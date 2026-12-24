@@ -366,3 +366,69 @@ fun TestMonitorAndRateLimiterUnit(t: ^testing.Test) {
 	let optErr = t.AssertErr(badOpt.Validate())
 	t.Equal(optErr.kind, .InvalidConfig)
 }
+
+@Test
+fun TestHubCowSnapshotRaceAndLazyReadBufGrow(t: ^testing.Test) {
+	// 1. Concurrent Join/Leave/RemoveSession + BroadcastShared verifies COW snapshot safety.
+	let hub = SessionHub.New()
+	let opts = ServerOptions{
+		readBufferBytes: 32_768
+		maxReadBufferBytes: 65_536
+		writeQueueCap: 128
+		writeBatchMaxBytes: 65_536
+		maxSessions: 256
+		readIdleMs: 0
+		writeIdleMs: 0
+		idleScanMs: 0
+		backpressure: .DropNewest
+		noDelay: true
+		tlsServer: .None
+	}
+	var raw = MakeBytes("cow-payload")
+	let shared = SharedBytes.FromOwned(var raw)
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			var k: I64 = 0
+			for k < 40 {
+				let s = Session.New(wid * 1000 + k + 1, "127.0.0.1:2000", false, opts, .None, .None)
+				hub.Join("cow", s)
+				_ = hub.BroadcastShared("cow", shared)
+				if k % 2 == 0 {
+					hub.Leave("cow", s)
+				} else {
+					hub.RemoveSession(s.Id())
+				}
+				k += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Equal(hub.GroupLen("cow"), 0)
+	t.Equal(hub.TotalGroups(), 0)
+	t.Equal(hub.BroadcastShared("cow", shared), 0)
+
+	// 2. ReadBuffer starting at 2 KiB grows cleanly to decode a 32 KiB frame.
+	let proto = LengthFieldProtocol(4, false, 65_536)
+	let enc = proto.encode
+	let dec = proto.decode
+	let big = List[U8].WithCapacity(32_768)
+	var bi: I64 = 0
+	for bi < 32_768 {
+		big.Push((bi % 251) as U8)
+		bi += 1
+	}
+	var wire = List[U8].New()
+	_ = t.AssertOk(enc(big, var wire))
+	var rb = ReadBuffer.New(2_048, 65_536)
+	_ = t.AssertOk(rb.Append(wire.AsSlice()))
+	let decoded = t.AssertSome(t.AssertOk(dec(var rb)))
+	t.Equal(decoded.Len(), 32_768)
+	t.Equal(decoded[0], 0u8)
+	t.Equal(decoded[32_767], (32_767 % 251) as U8)
+}
