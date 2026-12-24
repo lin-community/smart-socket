@@ -1,0 +1,249 @@
+//! Tests for type-safe `SwitchableProtocol[T]` hot upgrades (Plain & TLS 1.3 sticky packets)
+//! and pluggable `CustomTransport` via `WithTransportAdapter` (Spec 60 #11-#13).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.crypto
+import std.net
+import std.testing
+import std.time
+import std.tls
+
+enum UpgradeMsg {
+	Line(String)
+	Frame(List[U8])
+}
+
+fun WrapLineProtocol() -> Protocol[UpgradeMsg] {
+	let inner = LineProtocol(256)
+	let dec = inner.decode
+	let enc = inner.encode
+	Protocol[UpgradeMsg]{
+		decode: (var buf) => {
+			match try dec(var buf) {
+				.Some(s) => .Ok(.Some(.Line(s)))
+				.None => .Ok(.None)
+			}
+		}
+		encode: (msg, var out) => match msg {
+			.Line(s) => enc(s, var out)
+			.Frame(_) => .Err(SocketError.New(.Protocol, "line protocol cannot encode frame"))
+		}
+	}
+}
+
+fun WrapFrameProtocol() -> Protocol[UpgradeMsg] {
+	let inner = LengthFieldProtocol(4, false, 4096)
+	let dec = inner.decode
+	let enc = inner.encode
+	Protocol[UpgradeMsg]{
+		decode: (var buf) => {
+			match try dec(var buf) {
+				.Some(f) => .Ok(.Some(.Frame(f)))
+				.None => .Ok(.None)
+			}
+		}
+		encode: (msg, var out) => match msg {
+			.Frame(f) => enc(f, var out)
+			.Line(_) => .Err(SocketError.New(.Protocol, "frame protocol cannot encode line"))
+		}
+	}
+}
+
+fun RunStickyUpgradeScenario(t: ^testing.Test, useTls: Bool) {
+	let switches = Mutex[Map[I64, SwitchableProtocol[UpgradeMsg]]].New(Map[I64, SwitchableProtocol[UpgradeMsg]].New())
+	let frameCh = Channel[String].New(1)
+	let lineProto = WrapLineProtocol()
+	let frameProto = WrapFrameProtocol()
+
+	let srvProc = MessageProcessor[UpgradeMsg]{
+		process: (s, msg) => match msg {
+			.Line(line) => {
+				if line == "UPGRADE" {
+					match switches.With((m) => (*m).Get(s.Id())) {
+						.Some(sw) => sw.Switch(frameProto)
+						.None => {}
+					}
+				}
+			}
+			.Frame(bytes) => {
+				_ = frameCh.TrySend(String.FromBytes(bytes.AsSlice()))
+			}
+		}
+		onStateEvent: (s, ev) => match ev {
+			.SessionClosed => {
+				switches.With((m) => {
+					_ = (*m).Delete(s.Id())
+				})
+			}
+			_ => {}
+		}
+	}
+
+	var server = QuickServer[UpgradeMsg].New(lineProto, srvProc).WithProtocolFactory((s) => {
+		let sw = SwitchableProtocol[UpgradeMsg].New(lineProto)
+		switches.With((m) => { (*m).Set(s.Id(), sw) })
+		sw.AsProtocol()
+	})
+	var certDerOpt: ?List[U8] = .None
+	if useTls {
+		var seed: Array[U8, 32] = Array.Zero()
+		seed[0] = 0x11u8
+		seed[1] = 0x22u8
+		seed[31] = 0x99u8
+		let certDer = BuildSelfSignedEd25519CertDer(seed)
+		let tlsCfg = tls.TlsServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
+		certDerOpt = .Some(certDer)
+		server = server.WithTls(tlsCfg)
+	}
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+	let target = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))
+
+	// Pack "UPGRADE\n" + 4-byte length-prefixed binary frame into a SINGLE Write!
+	let binProto = LengthFieldProtocol(4, false, 4096)
+	let sticky = List[U8].New()
+	sticky.AppendSlice(b"UPGRADE\n")
+	sticky.AppendSlice(EncodeFrame(binProto, b"STICKY-BINARY-OK").AsSlice())
+
+	if useTls {
+		let certDer = t.AssertSome(certDerOpt)
+		let cert = t.AssertOk(crypto.X509Cert.ParseDer(certDer.AsSlice()))
+		let cCfg = tls.TlsConfig{
+			serverName: "localhost"
+			alpn: []
+			customRoots: [cert]
+			insecureSkipVerify: false
+		}
+		let raw = t.AssertOk(net.TcpStream.Connect(target))
+		var ts = t.AssertOk(tls.TlsStream.ConnectWith(raw, cCfg))
+		_ = t.AssertOk(ts.Write(sticky.AsSlice()))
+		match frameCh.RecvTimeoutMs(3_000) {
+			.Ok(s) => t.Equal(s, "STICKY-BINARY-OK")
+			_ => t.Fail("TLS upgrade lost sticky binary frame")
+		}
+		ts.Close()
+	} else {
+		var raw = t.AssertOk(net.TcpStream.Connect(target))
+		_ = t.AssertOk(raw.Write(sticky.AsSlice()))
+		match frameCh.RecvTimeoutMs(3_000) {
+			.Ok(s) => t.Equal(s, "STICKY-BINARY-OK")
+			_ => t.Fail("plain upgrade lost sticky binary frame")
+		}
+		raw.Close()
+	}
+	server.Shutdown()
+}
+
+// Spec 60 #11: Plain TCP protocol upgrade with handshake + binary frame in one packet.
+@Test
+fun TestProtocolUpgradePlainStickyPacket(t: ^testing.Test) {
+	RunStickyUpgradeScenario(t, false)
+}
+
+// Spec 60 #12: TLS 1.3 protocol upgrade with handshake + binary frame in one packet.
+@Test
+fun TestProtocolUpgradeTlsStickyPacket(t: ^testing.Test) {
+	RunStickyUpgradeScenario(t, true)
+}
+
+fun XorBytes(data: Slice[U8], key: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(data.Len())
+	var i: I64 = 0
+	for i < data.Len() {
+		out.Push(data[i] ^ key)
+		i += 1
+	}
+	out
+}
+
+// Spec 60 #13: Pluggable CustomTransport XOR adapter + handshake failure closes immediately.
+@Test
+fun TestCustomTransportAdapterAndHandshakeFail(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 4096)
+	let hub = SessionHub.New()
+	let mon = MonitorPlugin[List[U8]].New()
+	let key: U8 = 0x5Au8
+
+	let srvProc = MessageProcessor[List[U8]]{
+		process: (s, msg) => {
+			var wire = EncodeFrame(proto, msg.AsSlice())
+			_ = s.WriteOwned(var wire)
+		}
+		onStateEvent: (s, ev) => match ev {
+			.NewSession => hub.Join("xor", s)
+			_ => {}
+		}
+	}
+	var server = QuickServer[List[U8]].New(proto, srvProc).WithHub(hub).WithMonitor(mon).WithTransportAdapter((tcp) => {
+		let st = box tcp
+		.Ok(CustomTransport{
+			readInto: (buf, maxChunk) => {
+				let tmp = List[U8].WithCapacity(maxChunk)
+				match (*st).Read(tmp, maxChunk) {
+					.Ok(n) => {
+						var i: I64 = 0
+						for i < n {
+							buf.Push(tmp[i] ^ key)
+							i += 1
+						}
+						.Ok(n)
+					}
+					.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock { .Err(SocketError.New(.Timeout, e.message)) } else { .Err(SocketError.New(.Io, e.message)) }
+				}
+			}
+			writeAll: (data) => {
+				let enc = XorBytes(data, key)
+				match (*st).Write(enc.AsSlice()) {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(SocketError.New(.Io, e.message))
+				}
+			}
+			setReadTimeoutMs: (ms) => { (*st).SetReadTimeout(time.Duration.FromMillis(ms)) }
+			close: () => { (*st).Close() }
+		})
+	})
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	var cli = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))))
+	let plainWire = EncodeFrame(proto, b"XOR-HELLO")
+	let encWire = XorBytes(plainWire.AsSlice(), key)
+	_ = t.AssertOk(cli.Write(encWire.AsSlice()))
+	let rxEnc = List[U8].WithCapacity(64)
+	let n = t.AssertOk(cli.Read(rxEnc, plainWire.Len()))
+	let dec = XorBytes(rxEnc.AsSlice()[0..n], key)
+	let rb = box ReadBuffer.New(64, 1024)
+	_ = t.AssertOk((*rb).Append(dec.AsSlice()))
+	let pdec = proto.decode
+	let got = t.AssertSome(t.AssertOk(pdec(var *rb)))
+	t.Equal(String.FromBytes(got.AsSlice()), "XOR-HELLO")
+
+	var bcastFrame = EncodeFrame(proto, b"XOR-BCAST")
+	let bcast = SharedBytes.FromOwned(var bcastFrame)
+	t.Equal(hub.BroadcastShared("xor", bcast), 1)
+	cli.Close()
+	server.Shutdown()
+
+	// Failing transport handshake must never trigger NewSession and must increment totalErrors.
+	let newSessions = box atomic.I64.New(0)
+	let failMon = MonitorPlugin[List[U8]].New()
+	var failSrv = QuickServer[List[U8]].New(proto, MessageProcessor[List[U8]]{
+		process: (_s, _m) => {}
+		onStateEvent: (_s, ev) => match ev {
+			.NewSession => {
+				_ = (*newSessions).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}).WithMonitor(failMon).WithTransportAdapter((_tcp) => .Err(SocketError.New(.Tls, "handshake rejected")))
+	_ = t.AssertOk(failSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(failSrv.Start())
+	var badCli = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + failSrv.Port().ToString()))))
+	time.SleepMillis(80)
+	badCli.Close()
+	failSrv.Shutdown()
+	t.Equal((*newSessions).Load(), 0)
+	t.Assert(failMon.Snapshot().totalErrors >= 1)
+}

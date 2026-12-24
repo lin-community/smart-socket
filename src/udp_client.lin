@@ -1,0 +1,107 @@
+//! Connected UDP client sharing `Protocol[T]` with `UdpServer[T]`.
+
+import std.net
+import std.time
+
+/// High-level connected UDP client backed by Lin's async Netpoller.
+pub struct UdpClient[T] {
+	sock: net.UdpSocket
+	proto: Protocol[T]
+	readBuf: ReadBuffer
+	recvScratch: List[U8]
+}
+
+def[T] UdpClient[T] {
+	/// Binds an ephemeral local socket, connects to `remoteAddr`, and configures `readTimeoutMs`.
+	pub fun Dial(remoteAddr: String, proto: Protocol[T], readTimeoutMs: I64) -> UdpClient[T] ! SocketError {
+		let target = match net.SocketAddr.Parse(remoteAddr) {
+			.Some(a) => a
+			.None => return .Err(SocketError.New(.InvalidConfig, "invalid udp remote address: " + remoteAddr))
+		}
+		let bindIp = if target.ip.IsV6() { "::" } else { "0.0.0.0" }
+		let localAddr = match net.SocketAddr.FromHostPort(bindIp, 0u16) {
+			.Some(a) => a
+			.None => return .Err(SocketError.New(.InvalidConfig, "invalid local udp bind address"))
+		}
+		var sock = match net.UdpSocket.Bind(localAddr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(SocketError.New(.Io, e.message))
+		}
+		match sock.Connect(target) {
+			.Ok(_) => {}
+			.Err(e) => {
+				sock.Close()
+				return .Err(SocketError.New(.Io, e.message))
+			}
+		}
+		if readTimeoutMs > 0 {
+			sock.SetReadTimeout(time.Duration.FromMillis(readTimeoutMs))
+		}
+		.Ok(UdpClient[T]{
+			sock: sock
+			proto: proto
+			readBuf: ReadBuffer.New(4096, 65_535)
+			recvScratch: List[U8].WithCapacity(4096)
+		})
+	}
+
+	/// Sends a pre-encoded datagram payload to the connected peer.
+	pub fun Send(var self, payload: Slice[U8]) -> I64 ! SocketError {
+		match self.sock.Send(payload) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					.Err(SocketError.New(.Timeout, e.message))
+				} else {
+					.Err(SocketError.New(.Io, e.message))
+				}
+			}
+		}
+	}
+
+	/// Receives up to `maxBytes` raw bytes as the next datagram.
+	pub fun RecvRaw(var self, maxBytes: I64) -> List[U8] ! SocketError {
+		let limit = if maxBytes <= 0 || maxBytes > 65_535 { 65_535 } else { maxBytes }
+		self.recvScratch.Clear()
+		let n = match self.sock.Recv(self.recvScratch, limit) {
+			.Ok(got) => got
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					return .Err(SocketError.New(.Timeout, e.message))
+				}
+				return .Err(SocketError.New(.Io, e.message))
+			}
+		}
+		let out = List[U8].WithCapacity(n)
+		if n > 0 {
+			out.AppendSlice(self.recvScratch.AsSlice()[0..n])
+		}
+		.Ok(out)
+	}
+
+	/// Receives the next datagram and decodes it using the configured `Protocol[T]`.
+	pub fun Recv(var self) -> T ! SocketError {
+		self.recvScratch.Clear()
+		let n = match self.sock.Recv(self.recvScratch, 65_535) {
+			.Ok(got) => got
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					return .Err(SocketError.New(.Timeout, e.message))
+				}
+				return .Err(SocketError.New(.Io, e.message))
+			}
+		}
+		self.readBuf.Clear()
+		try self.readBuf.Append(self.recvScratch.AsSlice()[0..n])
+		let dec = self.proto.decode
+		match try dec(var self.readBuf) {
+			.Some(msg) => .Ok(msg)
+			.None => .Err(SocketError.New(.Protocol, "incomplete frame in udp datagram"))
+		}
+	}
+
+	/// Closes the underlying UDP socket (idempotent).
+	pub fun Close(var self) {
+		self.sock.Close()
+	}
+}

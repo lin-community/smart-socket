@@ -1,0 +1,374 @@
+//! Pluggable `CustomTransport` hook and Plain/TLS/Custom session I/O loops.
+//!
+//! - Plain TCP runs full-duplex reader + writer coroutines with zero-copy `.Single` writes.
+//! - TLS 1.3 (`std.tls`) and `CustomTransport` run single-owner protected I/O loops (`--race` clean).
+
+import std.net
+import std.time
+import std.tls
+
+/// Pluggable encrypted/wrapped stream adapter (e.g. TLCP, mTLS, or custom framing).
+///
+/// Driven by the session's single-owner event loop so `--race` stays clean with zero
+/// external dependencies inside `smart-socket`.
+pub struct CustomTransport {
+	pub readInto: (List[U8], I64) -> I64 ! SocketError
+	pub writeAll: (Slice[U8]) -> Unit ! SocketError
+	pub setReadTimeoutMs: (I64) -> Unit
+	pub close: () -> Unit
+}
+
+fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 { return false }
+				wb.RecordSyscall(n)
+				match counters {
+					.Some(c) => {
+						_ = (*c).bytesOut.FetchAdd(n)
+					}
+					.None => {}
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WriteAllTlsStream(var stream: tls.TlsStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match stream.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 { return false }
+				wb.RecordSyscall(n)
+				match counters {
+					.Some(c) => {
+						_ = (*c).bytesOut.FetchAdd(n)
+					}
+					.None => {}
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WriteAllCustom(writeAll: (Slice[U8]) -> Unit ! SocketError, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	let total = data.Len()
+	if total <= 0 { return true }
+	match writeAll(data) {
+		.Ok(_) => {
+			wb.RecordSyscall(total)
+			match counters {
+				.Some(c) => {
+					_ = (*c).bytesOut.FetchAdd(total)
+				}
+				.None => {}
+			}
+			true
+		}
+		.Err(_) => false
+	}
+}
+
+fun FlushBatchTcp(batch: WriteBatch, var tcp: net.TcpStream, batchBuf: List[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	match batch {
+		.Closed => false
+		.Single(payload, ack) => {
+			let ok = if payload.Len() == 0 { true } else { WriteAllTcpStream(var tcp, payload.AsSlice(), wb, counters) }
+			NotifyAck(ack, ok)
+			ok
+		}
+		.Coalesced(_, acks) => {
+			let ok = if batchBuf.Len() == 0 { true } else { WriteAllTcpStream(var tcp, batchBuf.AsSlice(), wb, counters) }
+			NotifyAcks(acks, ok)
+			ok
+		}
+	}
+}
+
+fun FlushBatchTls(batch: WriteBatch, var stream: tls.TlsStream, batchBuf: List[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	match batch {
+		.Closed => false
+		.Single(payload, ack) => {
+			let ok = if payload.Len() == 0 { true } else { WriteAllTlsStream(var stream, payload.AsSlice(), wb, counters) }
+			NotifyAck(ack, ok)
+			ok
+		}
+		.Coalesced(_, acks) => {
+			let ok = if batchBuf.Len() == 0 { true } else { WriteAllTlsStream(var stream, batchBuf.AsSlice(), wb, counters) }
+			NotifyAcks(acks, ok)
+			ok
+		}
+	}
+}
+
+fun FlushBatchCustom(batch: WriteBatch, writeAll: (Slice[U8]) -> Unit ! SocketError, batchBuf: List[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	match batch {
+		.Closed => false
+		.Single(payload, ack) => {
+			let ok = if payload.Len() == 0 { true } else { WriteAllCustom(writeAll, payload.AsSlice(), wb, counters) }
+			NotifyAck(ack, ok)
+			ok
+		}
+		.Coalesced(_, acks) => {
+			let ok = if batchBuf.Len() == 0 { true } else { WriteAllCustom(writeAll, batchBuf.AsSlice(), wb, counters) }
+			NotifyAcks(acks, ok)
+			ok
+		}
+	}
+}
+
+/// Runs a full-duplex plain TCP session with dedicated reader and writer coroutines.
+pub fun RunPlainSession[T](session: Session, tcp: net.TcpStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+	let wb = (*session.state).wb
+	let counters = (*session.state).counters
+	let batchMax = opts.writeBatchMaxBytes
+
+	// Writer coroutine owns batch buffer and writes `.Single` frames directly (zero copy).
+	let writerHandle = spawn {
+		var wtcp = tcp
+		var batchBuf = List[U8].WithCapacity(if batchMax < 65_536 { batchMax } else { 65_536 })
+		var carry: ?WriteItem = .None
+		for true {
+			let batch = wb.WaitAndDrainWriteBatch(var batchBuf, var carry)
+			match batch {
+				.Closed => break
+				_ => {
+					if !FlushBatchTcp(batch, var wtcp, batchBuf, wb, counters) {
+						(*session.state).closed.Store(true)
+						wb.CloseImmediate()
+						break
+					}
+				}
+			}
+		}
+		wtcp.Close()
+	}
+
+	DispatchStateEvent(session, .NewSession, plugins, processor)
+
+	var rtcp = tcp
+	var readBuf = ReadBuffer.New(opts.readBufferBytes, opts.maxReadBufferBytes)
+	for true {
+		if (*session.state).closed.Load() { break }
+		if (*session.state).paused.Load() {
+			if !WaitIfPaused(session) { break }
+			if readBuf.ReadableLen() > 0 {
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+				if (*session.state).paused.Load() { continue }
+			}
+		}
+		if (*session.state).closing.Load() { break }
+		match readBuf.ReadFromTcp(var rtcp, opts.readBufferBytes) {
+			.Ok(n) => {
+				if n == 0 {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					break
+				}
+				session.MarkRead(n)
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+			}
+			.Err(err) => {
+				if err.kind == .Timeout { continue }
+				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				}
+				break
+			}
+		}
+	}
+
+	if !(*session.state).closed.Load() {
+		wb.CloseQueue()
+	}
+	_ = writerHandle.Join()
+	(*session.state).closed.Store(true)
+	DispatchStateEvent(session, .SessionClosed, plugins, processor)
+}
+
+/// Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
+pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+	var ts = stream
+	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
+	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
+
+	let wb = (*session.state).wb
+	let counters = (*session.state).counters
+	let batchMax = opts.writeBatchMaxBytes
+	var batchBuf = List[U8].WithCapacity(if batchMax < 65_536 { batchMax } else { 65_536 })
+	var carry: ?WriteItem = .None
+	var readBuf = ReadBuffer.New(opts.readBufferBytes, opts.maxReadBufferBytes)
+
+	DispatchStateEvent(session, .NewSession, plugins, processor)
+
+	for true {
+		for true {
+			let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+			match batch {
+				.Closed => break
+				_ => {
+					if !FlushBatchTls(batch, var ts, batchBuf, wb, counters) {
+						(*session.state).closed.Store(true)
+						wb.CloseImmediate()
+						break
+					}
+				}
+			}
+		}
+
+		if wb.IsImmediateClosed() || (*session.state).closed.Load() || (*session.state).closing.Load() {
+			break
+		}
+		if (*session.state).paused.Load() {
+			_ = (*session.state).pauseWake.RecvTimeoutMs(pollMs)
+			continue
+		}
+		if readBuf.ReadableLen() > 0 {
+			let beforeLen = readBuf.ReadableLen()
+			if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+				break
+			}
+			if (*session.state).paused.Load() || (*session.state).closing.Load() || readBuf.ReadableLen() < beforeLen {
+				continue
+			}
+		}
+		match readBuf.ReadFromTls(var ts, opts.readBufferBytes) {
+			.Ok(n) => {
+				if n == 0 {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					break
+				}
+				session.MarkRead(n)
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+			}
+			.Err(err) => {
+				if err.kind == .Timeout { continue }
+				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				}
+				break
+			}
+		}
+	}
+
+	if !wb.IsImmediateClosed() {
+		for true {
+			let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+			match batch {
+				.Closed => break
+				_ => {
+					if !FlushBatchTls(batch, var ts, batchBuf, wb, counters) { break }
+				}
+			}
+		}
+	}
+
+	wb.CloseQueue()
+	(*session.state).closed.Store(true)
+	ts.Close()
+	DispatchStateEvent(session, .SessionClosed, plugins, processor)
+}
+
+/// Runs a pluggable `CustomTransport` session in a single-owner protected I/O loop (`--race` clean).
+pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
+	let setTimeout = transport.setReadTimeoutMs
+	setTimeout(pollMs)
+
+	let readInto = transport.readInto
+	let writeAll = transport.writeAll
+	let closeFn = transport.close
+	let wb = (*session.state).wb
+	let counters = (*session.state).counters
+	let batchMax = opts.writeBatchMaxBytes
+	var batchBuf = List[U8].WithCapacity(if batchMax < 65_536 { batchMax } else { 65_536 })
+	var carry: ?WriteItem = .None
+	var readBuf = ReadBuffer.New(opts.readBufferBytes, opts.maxReadBufferBytes)
+
+	DispatchStateEvent(session, .NewSession, plugins, processor)
+
+	for true {
+		for true {
+			let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+			match batch {
+				.Closed => break
+				_ => {
+					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+						(*session.state).closed.Store(true)
+						wb.CloseImmediate()
+						break
+					}
+				}
+			}
+		}
+
+		if wb.IsImmediateClosed() || (*session.state).closed.Load() || (*session.state).closing.Load() {
+			break
+		}
+		if (*session.state).paused.Load() {
+			_ = (*session.state).pauseWake.RecvTimeoutMs(pollMs)
+			continue
+		}
+		if readBuf.ReadableLen() > 0 {
+			let beforeLen = readBuf.ReadableLen()
+			if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+				break
+			}
+			if (*session.state).paused.Load() || (*session.state).closing.Load() || readBuf.ReadableLen() < beforeLen {
+				continue
+			}
+		}
+		match readBuf.ReadFromCustom(readInto, opts.readBufferBytes) {
+			.Ok(n) => {
+				if n == 0 {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					break
+				}
+				session.MarkRead(n)
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+			}
+			.Err(err) => {
+				if err.kind == .Timeout { continue }
+				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				}
+				break
+			}
+		}
+	}
+
+	if !wb.IsImmediateClosed() {
+		for true {
+			let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+			match batch {
+				.Closed => break
+				_ => {
+					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) { break }
+				}
+			}
+		}
+	}
+
+	wb.CloseQueue()
+	(*session.state).closed.Store(true)
+	closeFn()
+	DispatchStateEvent(session, .SessionClosed, plugins, processor)
+}

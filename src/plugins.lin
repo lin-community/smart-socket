@@ -36,13 +36,14 @@ pub struct MonitorSnapshot {
 	pub bytesOut: I64
 	pub droppedWrites: I64
 	pub decodeErrors: I64
+	pub totalErrors: I64
 }
 
 def MonitorSnapshot: Eq {
-	/// Returns `true` if all nine counters match exactly.
+	/// Returns `true` if all counters match exactly.
 	@NoGC
 	pub fun Eq(self, other: MonitorSnapshot) -> Bool {
-		self.activeSessions == other.activeSessions && self.totalAccepted == other.totalAccepted && self.totalRejected == other.totalRejected && self.messagesIn == other.messagesIn && self.messagesOut == other.messagesOut && self.bytesIn == other.bytesIn && self.bytesOut == other.bytesOut && self.droppedWrites == other.droppedWrites && self.decodeErrors == other.decodeErrors
+		self.activeSessions == other.activeSessions && self.totalAccepted == other.totalAccepted && self.totalRejected == other.totalRejected && self.messagesIn == other.messagesIn && self.messagesOut == other.messagesOut && self.bytesIn == other.bytesIn && self.bytesOut == other.bytesOut && self.droppedWrites == other.droppedWrites && self.decodeErrors == other.decodeErrors && self.totalErrors == other.totalErrors
 	}
 }
 
@@ -57,6 +58,7 @@ pub struct MonitorCounters {
 	pub bytesOut: atomic.I64
 	pub droppedWrites: atomic.I64
 	pub decodeErrors: atomic.I64
+	pub totalErrors: atomic.I64
 }
 
 def MonitorCounters {
@@ -72,6 +74,7 @@ def MonitorCounters {
 			bytesOut: atomic.I64.New(0)
 			droppedWrites: atomic.I64.New(0)
 			decodeErrors: atomic.I64.New(0)
+			totalErrors: atomic.I64.New(0)
 		}
 	}
 
@@ -88,6 +91,7 @@ def MonitorCounters {
 			bytesOut: self.bytesOut.Load()
 			droppedWrites: self.droppedWrites.Load()
 			decodeErrors: self.decodeErrors.Load()
+			totalErrors: self.totalErrors.Load()
 		}
 	}
 }
@@ -121,6 +125,7 @@ def[T] MonitorPlugin[T] {
 			bytesOut: (*self.counters).bytesOut.Load()
 			droppedWrites: (*self.counters).droppedWrites.Load()
 			decodeErrors: (*self.counters).decodeErrors.Load()
+			totalErrors: (*self.counters).totalErrors.Load()
 		}
 	}
 
@@ -173,10 +178,17 @@ def[T] MonitorPlugin[T] {
 		_ = (*self.counters).droppedWrites.FetchAdd(1)
 	}
 
-	/// Records a decode error.
+	/// Records a decode error (and increments `totalErrors`).
 	@NoGC
 	pub fun RecordDecodeError(self) {
 		_ = (*self.counters).decodeErrors.FetchAdd(1)
+		_ = (*self.counters).totalErrors.FetchAdd(1)
+	}
+
+	/// Records a general transport/handshake/protocol error.
+	@NoGC
+	pub fun RecordError(self) {
+		_ = (*self.counters).totalErrors.FetchAdd(1)
 	}
 
 	/// Converts this monitor into a `Plugin[T]` hook bundle.
@@ -192,6 +204,7 @@ def[T] MonitorPlugin[T] {
 				match ev {
 					.DecodeError(_) => {
 						_ = (*c).decodeErrors.FetchAdd(1)
+						_ = (*c).totalErrors.FetchAdd(1)
 					}
 					_ => {}
 				}

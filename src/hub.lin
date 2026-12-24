@@ -138,6 +138,69 @@ def SessionHub {
 		sent
 	}
 
+	/// Broadcasts an immutable `SharedBytes` payload to every live session in `group` with zero payload copying.
+	pub fun BroadcastShared(self, group: String, shared: SharedBytes) -> I64 {
+		let targets = self.state.With((st) => {
+			let out = List[Session].New()
+			match (*st).groups.Get(group) {
+				.Some(members) => {
+					for _, s in members {
+						out.Push(s)
+					}
+				}
+				.None => {}
+			}
+			out
+		})
+		var sent: I64 = 0
+		var i: I64 = 0
+		for i < targets.Len() {
+			let s = targets[i]
+			if !s.IsClosed() {
+				match s.WriteShared(shared) {
+					.Ok(_) => {
+						sent += 1
+					}
+					.Err(_) => {}
+				}
+			}
+			i += 1
+		}
+		sent
+	}
+
+	/// Broadcasts an immutable `SharedBytes` payload to every unique live session across all groups.
+	pub fun BroadcastAllShared(self, shared: SharedBytes) -> I64 {
+		let targets = self.state.With((st) => {
+			let seen = Map[I64, Bool].New()
+			let out = List[Session].New()
+			for _, members in (*st).groups {
+				for sid, s in members {
+					if !seen.Has(sid) {
+						seen.Set(sid, true)
+						out.Push(s)
+					}
+				}
+			}
+			out
+		})
+		var sent: I64 = 0
+		var i: I64 = 0
+		for i < targets.Len() {
+			let s = targets[i]
+			if !s.IsClosed() {
+				match s.WriteShared(shared) {
+					.Ok(_) => {
+						sent += 1
+					}
+					.Err(_) => {}
+				}
+			}
+			i += 1
+		}
+		sent
+	}
+
 	/// Returns the number of sessions currently in `group`.
 	pub fun GroupLen(self, group: String) -> I64 {
 		self.state.With((st) => {

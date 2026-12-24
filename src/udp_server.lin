@@ -1,0 +1,573 @@
+//! Sharded ordered UDP virtual session server built on `std.net.UdpSocket`.
+//!
+//! Maps connectionless remote `SocketAddr` endpoints to stateful `UdpSession` handles
+//! with zero per-session idle coroutines, Fail-Closed hard caps, TTL eviction, and optional
+//! `Fnv1a64(remoteAddr) % workerCount` sharded ordered worker queues.
+
+import core.atomic
+import std.net
+import std.sync
+import std.time
+
+enum UdpTask[T] {
+	Packet(UdpSession, Bool, T)
+	Close(UdpSession)
+}
+
+struct UdpServerRuntime[T] {
+	proto: Protocol[T]
+	opts: UdpOptions
+	counters: ^MonitorCounters
+	limiter: ?RateLimiterPlugin[T]
+	onConnect: (UdpSession) -> Unit
+	onMessage: (UdpSession, T) -> Unit
+	onClose: (UdpSession) -> Unit
+	onError: (?UdpSession, SocketError) -> Unit
+	nextId: atomic.I64
+	activeCount: atomic.I64
+	running: atomic.Bool
+	sessions: Mutex[Map[String, UdpSession]]
+	recvSock: net.UdpSocket
+	sendMu: Mutex[net.UdpSocket]
+	workers: List[Channel[UdpTask[T]]]
+	sweepStop: Channel[Bool]
+	wg: sync.WaitGroup
+}
+
+/// Chainable UDP virtual session server with Fail-Closed caps and sharded ordered workers.
+pub struct UdpServer[T] {
+	addr: String
+	proto: Protocol[T]
+	opts: UdpOptions
+	counters: ^MonitorCounters
+	onConnect: (UdpSession) -> Unit
+	onMessage: (UdpSession, T) -> Unit
+	onClose: (UdpSession) -> Unit
+	onError: (?UdpSession, SocketError) -> Unit
+	rt: ?^UdpServerRuntime[T]
+	boundPort: U16
+}
+
+def[T] UdpServer[T] {
+	/// Creates a new `UdpServer[T]` bound to `addr` when `Start()` or `Serve()` is called.
+	pub fun New(addr: String, proto: Protocol[T], opts: UdpOptions) -> UdpServer[T] {
+		UdpServer[T]{
+			addr: addr
+			proto: proto
+			opts: opts
+			counters: MonitorCounters.New()
+			onConnect: (_s: UdpSession) => {}
+			onMessage: (_s: UdpSession, _msg: T) => {}
+			onClose: (_s: UdpSession) => {}
+			onError: (_s: ?UdpSession, _err: SocketError) => {}
+			rt: .None
+			boundPort: 0u16
+		}
+	}
+
+	/// Sets the callback invoked once when a new remote UDP peer creates a virtual session.
+	pub fun OnConnect(self, cb: (UdpSession) -> Unit) -> UdpServer[T] {
+		UdpServer[T]{
+			addr: self.addr
+			proto: self.proto
+			opts: self.opts
+			counters: self.counters
+			onConnect: cb
+			onMessage: self.onMessage
+			onClose: self.onClose
+			onError: self.onError
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Sets the callback invoked for each decoded inbound UDP message.
+	pub fun OnMessage(self, cb: (UdpSession, T) -> Unit) -> UdpServer[T] {
+		UdpServer[T]{
+			addr: self.addr
+			proto: self.proto
+			opts: self.opts
+			counters: self.counters
+			onConnect: self.onConnect
+			onMessage: cb
+			onClose: self.onClose
+			onError: self.onError
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Sets the callback invoked once when a virtual session closes or expires by TTL.
+	pub fun OnClose(self, cb: (UdpSession) -> Unit) -> UdpServer[T] {
+		UdpServer[T]{
+			addr: self.addr
+			proto: self.proto
+			opts: self.opts
+			counters: self.counters
+			onConnect: self.onConnect
+			onMessage: self.onMessage
+			onClose: cb
+			onError: self.onError
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Sets the callback invoked on decode, socket, or protocol errors.
+	pub fun OnError(self, cb: (?UdpSession, SocketError) -> Unit) -> UdpServer[T] {
+		UdpServer[T]{
+			addr: self.addr
+			proto: self.proto
+			opts: self.opts
+			counters: self.counters
+			onConnect: self.onConnect
+			onMessage: self.onMessage
+			onClose: self.onClose
+			onError: cb
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Binds the UDP socket and starts the receiver loop, optional TTL sweeper, and shard workers.
+	pub fun Start(var self) -> Unit ! SocketError {
+		try self.opts.Validate()
+		let bindAddr = match net.SocketAddr.Parse(self.addr) {
+			.Some(a) => a
+			.None => return .Err(SocketError.New(.InvalidConfig, "invalid udp bind address: " + self.addr))
+		}
+		var sock = match net.UdpSocket.Bind(bindAddr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(SocketError.New(.Io, e.message))
+		}
+		sock.SetReadTimeout(time.Duration.FromMillis(self.opts.recvTimeoutMs))
+		self.boundPort = sock.Port()
+
+		let limiter: ?RateLimiterPlugin[T] = if self.opts.rateLimitPerSec > 0 {
+			let r = self.opts.rateLimitPerSec as F64
+			.Some(RateLimiterPlugin[T].New(r, r, 0.0, 0.0, false))
+		} else {
+			.None
+		}
+		let workers = List[Channel[UdpTask[T]]].WithCapacity(self.opts.workerCount)
+		var wi: I64 = 0
+		for wi < self.opts.workerCount {
+			workers.Push(Channel[UdpTask[T]].New(self.opts.workerQueueCap))
+			wi += 1
+		}
+
+		let runtime = box UdpServerRuntime[T]{
+			proto: self.proto
+			opts: self.opts
+			counters: self.counters
+			limiter: limiter
+			onConnect: self.onConnect
+			onMessage: self.onMessage
+			onClose: self.onClose
+			onError: self.onError
+			nextId: atomic.I64.New(1)
+			activeCount: atomic.I64.New(0)
+			running: atomic.Bool.New(true)
+			sessions: Mutex[Map[String, UdpSession]].New(Map[String, UdpSession].New())
+			recvSock: sock
+			sendMu: Mutex[net.UdpSocket].New(sock)
+			workers: workers
+			sweepStop: Channel[Bool].New(1)
+			wg: sync.WaitGroup.New()
+		}
+		self.rt = .Some(runtime)
+
+		wi = 0
+		for wi < workers.Len() {
+			let ch = workers[wi]
+			let wRt = runtime
+			(*runtime).wg.Add(1)
+			_ = spawn {
+				RunUdpWorker(wRt, ch)
+				(*wRt).wg.Done()
+			}
+			wi += 1
+		}
+
+		if self.opts.sessionTtlMs > 0 && self.opts.sweepIntervalMs > 0 {
+			let sRt = runtime
+			(*runtime).wg.Add(1)
+			_ = spawn {
+				RunUdpSweeper(sRt)
+				(*sRt).wg.Done()
+			}
+		}
+
+		let rRt = runtime
+		(*runtime).wg.Add(1)
+		_ = spawn {
+			RunUdpRecvLoop(rRt)
+			(*rRt).wg.Done()
+		}
+		.Ok(.())
+	}
+
+	/// Starts the UDP server and blocks until `Stop()` completes.
+	pub fun Serve(var self) -> Unit ! SocketError {
+		try self.Start()
+		match self.rt {
+			.Some(r) => {
+				(*r).wg.Wait()
+			}
+			.None => {}
+		}
+		.Ok(.())
+	}
+
+	/// Stops receiving, closes shard workers and socket, and waits for clean shutdown (`<= 250ms`).
+	pub fun Stop(var self) {
+		let rt = match self.rt {
+			.Some(r) => r
+			.None => return
+		}
+		if !(*rt).running.CompareExchange(true, false) { return }
+		_ = (*rt).sweepStop.TrySend(true)
+		var rs = (*rt).recvSock
+		rs.Close()
+		var wi: I64 = 0
+		for wi < (*rt).workers.Len() {
+			var ch = (*rt).workers[wi]
+			ch.Close()
+			wi += 1
+		}
+		let active = (*rt).sessions.With((m) => {
+			let out = List[UdpSession].New()
+			for _, s in *m {
+				out.Push(s)
+			}
+			(*m).Clear()
+			out
+		})
+		var si: I64 = 0
+		for si < active.Len() {
+			let s = active[si]
+			if (*s.state).closed.CompareExchange(false, true) {
+				_ = (*rt).activeCount.FetchSub(1)
+				_ = (*(*rt).counters).activeSessions.FetchSub(1)
+				let cb = (*rt).onClose
+				cb(s)
+			}
+			si += 1
+		}
+		(*rt).wg.Wait()
+	}
+
+	/// Returns the bound local UDP port (`0` before `Start`).
+	@NoGC
+	pub fun BoundPort(self) -> U16 {
+		self.boundPort
+	}
+
+	/// Returns the current number of active virtual sessions.
+	@NoGC
+	pub fun ActiveSessions(self) -> I64 {
+		match self.rt {
+			.Some(r) => (*r).activeCount.Load()
+			.None => 0
+		}
+	}
+
+	/// Returns a zero-allocation snapshot of server-wide atomic counters.
+	@NoGC
+	pub fun Snapshot(self) -> MonitorSnapshot {
+		MonitorSnapshot{
+			activeSessions: (*self.counters).activeSessions.Load()
+			totalAccepted: (*self.counters).totalAccepted.Load()
+			totalRejected: (*self.counters).totalRejected.Load()
+			messagesIn: (*self.counters).messagesIn.Load()
+			messagesOut: (*self.counters).messagesOut.Load()
+			bytesIn: (*self.counters).bytesIn.Load()
+			bytesOut: (*self.counters).bytesOut.Load()
+			droppedWrites: (*self.counters).droppedWrites.Load()
+			decodeErrors: (*self.counters).decodeErrors.Load()
+			totalErrors: (*self.counters).totalErrors.Load()
+		}
+	}
+
+	/// Broadcasts an immutable `SharedBytes` payload to all currently active virtual sessions.
+	pub fun BroadcastShared(self, shared: SharedBytes) -> I64 {
+		let rt = match self.rt {
+			.Some(r) => r
+			.None => return 0
+		}
+		let targets = (*rt).sessions.With((m) => {
+			let out = List[UdpSession].New()
+			for _, s in *m {
+				out.Push(s)
+			}
+			out
+		})
+		var sent: I64 = 0
+		var i: I64 = 0
+		for i < targets.Len() {
+			let s = targets[i]
+			if !s.IsClosed() {
+				match s.SendShared(shared) {
+					.Ok(_) => {
+						sent += 1
+					}
+					.Err(_) => {}
+				}
+			}
+			i += 1
+		}
+		sent
+	}
+}
+
+fun RemoveUdpSessionFromRuntime[T](rt: ^UdpServerRuntime[T], s: UdpSession) {
+	let key = s.RemoteAddrStr()
+	let removed = (*rt).sessions.With((m) => {
+		match (*m).Get(key) {
+			.Some(cur) => if cur.Id() == s.Id() {
+				_ = (*m).Delete(key)
+				true
+			} else {
+				false
+			}
+			.None => false
+		}
+	})
+	if removed {
+		_ = (*rt).activeCount.FetchSub(1)
+		_ = (*(*rt).counters).activeSessions.FetchSub(1)
+		match (*rt).limiter {
+			.Some(rl) => rl.RemoveSession(s.Id())
+			.None => {}
+		}
+	}
+	let cb = (*rt).onClose
+	cb(s)
+}
+
+fun RunUdpWorker[T](rt: ^UdpServerRuntime[T], ch: Channel[UdpTask[T]]) {
+	for true {
+		match <-ch {
+			.None => break
+			.Some(task) => match task {
+				.Packet(sess, isNew, msg) => {
+					if isNew {
+						let onConn = (*rt).onConnect
+						onConn(sess)
+					}
+					if !sess.IsClosed() {
+						let onMsg = (*rt).onMessage
+						onMsg(sess, msg)
+					}
+				}
+				.Close(sess) => {
+					if (*sess.state).closed.CompareExchange(false, true) {
+						RemoveUdpSessionFromRuntime(rt, sess)
+					}
+				}
+			}
+		}
+	}
+}
+
+fun RunUdpSweeper[T](rt: ^UdpServerRuntime[T]) {
+	let ttl = (*rt).opts.sessionTtlMs
+	let interval = (*rt).opts.sweepIntervalMs
+	let workerCount = (*rt).workers.Len()
+	for (*rt).running.Load() {
+		match (*rt).sweepStop.RecvTimeoutMs(interval) {
+			.Ok(_) => break
+			.Closed => break
+			.Empty => {}
+		}
+		if !(*rt).running.Load() { break }
+		let now = NowMs()
+		let expired = (*rt).sessions.With((m) => {
+			let out = List[UdpSession].New()
+			for _, s in *m {
+				if now - s.LastActiveMs() >= ttl {
+					out.Push(s)
+				}
+			}
+			out
+		})
+		var i: I64 = 0
+		for i < expired.Len() {
+			let s = expired[i]
+			if workerCount > 0 {
+				let idx = (Fnv1a64(s.RemoteAddrStr()) % workerCount as U64) as I64
+				match (*rt).workers[idx].TrySend(.Close(s)) {
+					.Ok => {}
+					_ => {
+						if (*s.state).closed.CompareExchange(false, true) {
+							RemoveUdpSessionFromRuntime(rt, s)
+						}
+					}
+				}
+			} else {
+				if (*s.state).closed.CompareExchange(false, true) {
+					RemoveUdpSessionFromRuntime(rt, s)
+				}
+			}
+			i += 1
+		}
+	}
+}
+
+fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
+	let maxBytes = (*rt).opts.maxDatagramBytes
+	let maxSessions = (*rt).opts.maxSessions
+	let workerCount = (*rt).workers.Len()
+	let dec = (*rt).proto.decode
+	var sock = (*rt).recvSock
+	let dgram = List[U8].WithCapacity(if maxBytes < 65_535 { maxBytes } else { 65_535 })
+	var rb = ReadBuffer.New(maxBytes, maxBytes)
+
+	for (*rt).running.Load() {
+		dgram.Clear()
+		let meta = match sock.RecvFrom(dgram, maxBytes) {
+			.Ok(m) => m
+			.Err(e) => {
+				if !(*rt).running.Load() { break }
+				if e.kind == .TimedOut || e.kind == .WouldBlock { continue }
+				_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+				let onErr = (*rt).onError
+				onErr(.None, SocketError.New(.Io, e.message))
+				continue
+			}
+		}
+		if meta.n <= 0 { continue }
+		_ = (*(*rt).counters).bytesIn.FetchAdd(meta.n)
+
+		let remoteKey = meta.from.ToString()
+		let now = NowMs()
+		let .(sessOpt, isNew) = (*rt).sessions.With((m) => {
+			match (*m).Get(remoteKey) {
+				.Some(existing) => {
+					(*existing.state).lastActiveMs.Store(now)
+					let found: ?UdpSession = .Some(existing)
+					.(found, false)
+				}
+				.None => {
+					if (*m).Len() >= maxSessions {
+						let empty: ?UdpSession = .None
+						return .(empty, false)
+					}
+					let sid = (*rt).nextId.FetchAdd(1)
+					let closeRt = rt
+					let st = box UdpSessionState{
+						id: sid
+						remote: meta.from
+						remoteStr: remoteKey
+						lastActiveMs: atomic.I64.New(now)
+						closed: atomic.Bool.New(false)
+						sendMu: (*rt).sendMu
+						counters: (*rt).counters
+						attachments: Mutex[?Map[String, String]].New(.None)
+						onCloseHook: (closedSess: UdpSession) => { RemoveUdpSessionFromRuntime(closeRt, closedSess) }
+					}
+					let created = UdpSession{ state: st }
+					(*m).Set(remoteKey, created)
+					let out: ?UdpSession = .Some(created)
+					.(out, true)
+				}
+			}
+		})
+		let sess = match sessOpt {
+			.Some(s) => s
+			.None => {
+				_ = (*(*rt).counters).totalRejected.FetchAdd(1)
+				continue
+			}
+		}
+
+		if isNew {
+			_ = (*(*rt).counters).totalAccepted.FetchAdd(1)
+			_ = (*(*rt).counters).activeSessions.FetchAdd(1)
+			_ = (*rt).activeCount.FetchAdd(1)
+		}
+
+		match (*rt).limiter {
+			.Some(rl) => {
+				if !rl.AllowMessageAt(sess.Id(), now) {
+					_ = (*(*rt).counters).totalRejected.FetchAdd(1)
+					if isNew {
+						if (*sess.state).closed.CompareExchange(false, true) {
+							let removed = (*rt).sessions.With((m) => (*m).Delete(remoteKey))
+							if removed {
+								_ = (*rt).activeCount.FetchSub(1)
+								_ = (*(*rt).counters).activeSessions.FetchSub(1)
+								_ = (*(*rt).counters).totalAccepted.FetchSub(1)
+							}
+						}
+					}
+					continue
+				}
+			}
+			.None => {}
+		}
+
+		rb.Clear()
+		match rb.Append(dgram.AsSlice()[0..meta.n]) {
+			.Ok(_) => {}
+			.Err(err) => {
+				_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
+				_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+				let onErr = (*rt).onError
+				onErr(.Some(sess), err)
+				continue
+			}
+		}
+		let msg = match dec(var rb) {
+			.Ok(opt) => match opt {
+				.Some(v) => v
+				.None => {
+					let err = SocketError.New(.Protocol, "incomplete frame in udp datagram")
+					_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
+					_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+					let onErr = (*rt).onError
+					onErr(.Some(sess), err)
+					continue
+				}
+			}
+			.Err(err) => {
+				_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
+				_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+				let onErr = (*rt).onError
+				onErr(.Some(sess), err)
+				continue
+			}
+		}
+		_ = (*(*rt).counters).messagesIn.FetchAdd(1)
+
+		if workerCount > 0 {
+			let idx = (Fnv1a64(remoteKey) % workerCount as U64) as I64
+			match (*rt).workers[idx].TrySend(.Packet(sess, isNew, msg)) {
+				.Ok => {}
+				.Full => {
+					_ = (*(*rt).counters).totalRejected.FetchAdd(1)
+					if isNew {
+						if (*sess.state).closed.CompareExchange(false, true) {
+							let removed = (*rt).sessions.With((m) => (*m).Delete(remoteKey))
+							if removed {
+								_ = (*rt).activeCount.FetchSub(1)
+								_ = (*(*rt).counters).activeSessions.FetchSub(1)
+								_ = (*(*rt).counters).totalAccepted.FetchSub(1)
+							}
+						}
+					}
+				}
+				.Closed => break
+			}
+		} else {
+			if isNew {
+				let onConn = (*rt).onConnect
+				onConn(sess)
+			}
+			if !sess.IsClosed() {
+				let onMsg = (*rt).onMessage
+				onMsg(sess, msg)
+			}
+		}
+	}
+}

@@ -13,8 +13,8 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src`
-Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
+## Module `.Users.xcmrfc.GolandProjects.lin-community.smart-socket.src`
+Reusable bounded `ReadBuffer` with SIMD byte scanning and zero-copy length-field probing.
 - `pub struct ReadBuffer { /* private fields */ }` — Reusable compacting read buffer enforcing a hard `maxBytes` memory budget.
 - `pub fun ReadBuffer.New(initialCap: I64, maxBytes: I64) -> ReadBuffer` — Creates a `ReadBuffer` with initial capacity and hard maximum size.
 - `pub fun ReadBuffer.WithMaxBytes(maxBytes: I64) -> ReadBuffer` — Creates a `ReadBuffer` bounded by `maxBytes`.
@@ -23,32 +23,20 @@ Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
 - `pub fun ReadBuffer.Capacity(self) -> I64` — Returns the backing storage capacity in bytes.
 - `pub fun ReadBuffer.MaxBytes(self) -> I64` — Returns the configured hard maximum buffer size in bytes.
 - `pub fun ReadBuffer.ReadableSlice(self) -> Slice[U8]` — Returns a read-only zero-copy slice of the unread bytes.
+- `pub fun ReadBuffer.PeekSlice(self, startOffset: I64, endOffset: I64) -> Slice[U8]` — Returns a zero-copy read-only slice covering unread offsets `[startOffset, endOffset)`.
 - `pub fun ReadBuffer.Consume(var self, n: I64)` — Advances the read cursor by `n` bytes, resetting immediately when drained.
 - `pub fun ReadBuffer.Compact(var self)` — Shifts unread bytes back to offset `0` using a reusable swap buffer.
 - `pub fun ReadBuffer.Clear(var self)` — Clears all buffered bytes and resets the read cursor to `0`.
 - `pub fun ReadBuffer.Append(var self, data: Slice[U8]) -> Result[Unit,SocketError]` — Appends `data` to the buffer after compacting if needed, enforcing `maxBytes`.
 - `pub fun ReadBuffer.ReadFromTcp(var self, var stream: net.TcpStream, maxChunk: I64) -> Result[I64,SocketError]` — Prepares free tail space (compacting if needed) and reads directly from `stream`.
 - `pub fun ReadBuffer.ReadFromTls(var self, var stream: tls.TlsStream, maxChunk: I64) -> Result[I64,SocketError]` — Prepares free tail space (compacting if needed) and reads directly from a TLS stream.
+- `pub fun ReadBuffer.ReadFromCustom(var self, readInto: Func(List[U8],I64)->Result[I64,SocketError], maxChunk: I64) -> Result[I64,SocketError]` — Prepares free tail space (compacting if needed) and reads directly via a `CustomTransport`.
 - `pub fun ReadBuffer.PeekByte(self, i: I64) -> Option[U8]` — Returns the byte at relative offset `i` from `readPos`, or `.None` if out of bounds.
 - `pub fun ReadBuffer.ReadU16Be(self) -> Option[U16]` — Reads a big-endian `U16` at the start of the unread region without consuming bytes.
 - `pub fun ReadBuffer.ReadU32Be(self) -> Option[U32]` — Reads a big-endian `U32` at the start of the unread region without consuming bytes.
-- `pub fun ReadBuffer.FindByte(self, b: U8) -> Option[I64]` — Finds the first relative offset of byte `b` in the unread region.
-- `pub fun ReadBuffer.FindBytes(self, delim: Slice[U8]) -> Option[I64]` — Finds the first relative offset of `delim` in the unread region.
-- `pub struct WriteItem { pub data: List[U8] pub flush: Bool }` — Queued outbound frame item inside `WriteBuffer`.
-- `pub struct WriteBuffer { /* private fields */ }` — Bounded outbound write queue supporting automatic batch coalescing and backpressure.
-- `pub fun WriteBuffer.New(queueCap: I64, batchMaxBytes: I64, policy: BackpressurePolicy) -> WriteBuffer` — Creates a handle-backed `WriteBuffer` with bounded queue capacity and batch ceiling.
-- `pub fun WriteBuffer.CloseQueue(self)` — Closes the underlying queue at most once so queued items can drain (or abort).
-- `pub fun WriteBuffer.CloseImmediate(self)` — Requests immediate termination without draining pending items.
-- `pub fun WriteBuffer.IsClosed(self) -> Bool` — Returns `true` if the write queue has been closed.
-- `pub fun WriteBuffer.IsImmediateClosed(self) -> Bool` — Returns `true` if immediate termination was requested.
-- `pub fun WriteBuffer.QueueLen(self) -> I64` — Returns the number of queued items waiting to be drained.
-- `pub fun WriteBuffer.DroppedWrites(self) -> I64` — Returns total messages dropped due to `DropNewest` or `CloseSession` backpressure.
-- `pub fun WriteBuffer.WriteSyscalls(self) -> I64` — Returns total underlying socket `Write` calls issued.
-- `pub fun WriteBuffer.BytesOut(self) -> I64` — Returns total payload bytes flushed to the underlying transport.
-- `pub fun WriteBuffer.RecordSyscall(self, bytes: I64)` — Records a completed underlying write syscall and byte count.
-- `pub fun WriteBuffer.Enqueue(self, data: Slice[U8], flush: Bool) -> Result[Unit,SocketError]` — Enqueues `data` according to the configured `BackpressurePolicy`.
-- `pub fun WriteBuffer.WaitAndDrainBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> I64` — Blocks until at least one item is available (or queue closes), then coalesces
-- `pub fun WriteBuffer.TryDrainBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> I64` — Non-blocking drain used by the single-owner TLS loop.
+- `pub fun ReadBuffer.PeekLengthField(self, headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64) -> Result[Option[AnonPos(I64,I64)],SocketError]` — Probes a big-endian length-prefixed frame (`headerBytes = 2` or `4`) without consuming bytes.
+- `pub fun ReadBuffer.FindByte(self, b: U8) -> Option[I64]` — Finds the first relative offset of byte `b` in the unread region using 128-bit SIMD.
+- `pub fun ReadBuffer.FindBytes(self, delim: Slice[U8]) -> Option[I64]` — Finds the first relative offset of `delim` in the unread region (SIMD-accelerated first-byte scan).
 - `pub struct QuickClient[T] { /* private fields */ }` — High-level chainable TCP/TLS long-connection client.
 - `pub fun QuickClient.New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickClient[T]` — Creates a new `QuickClient` using `protocol` and `processor`.
 - `pub fun QuickClient.WithOptions(self, opts: ServerOptions) -> QuickClient[T]` — Replaces client session buffer and backpressure options.
@@ -74,13 +62,15 @@ Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
 - `pub fun SessionHub.Leave(self, group: String, session: Session)` — Removes `session` from `group`.
 - `pub fun SessionHub.RemoveSession(self, id: I64)` — Removes session `id` from every group it joined (safe to call on `SessionClosed`).
 - `pub fun SessionHub.Broadcast(self, group: String, rawFrame: Slice[U8]) -> I64` — Fans out a pre-encoded `rawFrame` to every live session in `group`.
+- `pub fun SessionHub.BroadcastShared(self, group: String, shared: SharedBytes) -> I64` — Broadcasts an immutable `SharedBytes` payload to every live session in `group` with zero payload copying.
+- `pub fun SessionHub.BroadcastAllShared(self, shared: SharedBytes) -> I64` — Broadcasts an immutable `SharedBytes` payload to every unique live session across all groups.
 - `pub fun SessionHub.GroupLen(self, group: String) -> I64` — Returns the number of sessions currently in `group`.
 - `pub fun SessionHub.TotalGroups(self) -> I64` — Returns the number of non-empty groups managed by this hub.
 - `pub struct Plugin[T] { pub shouldAccept: Func(String)->Bool pub preProcess: Func(Session,T)->Bool pub onStateEvent: Func(Session,StateEvent)->Unit }` — Lifecycle and message interception hooks stored in `List[Plugin[T]]` (zero `dyn` boxing).
 - `pub fun Plugin.Noop() -> Plugin[T]` — Returns a no-op plugin that accepts all connections and messages.
-- `pub struct MonitorSnapshot { pub activeSessions: I64 pub totalAccepted: I64 pub totalRejected: I64 pub messagesIn: I64 pub messagesOut: I64 pub bytesIn: I64 pub bytesOut: I64 pub droppedWrites: I64 pub decodeErrors: I64 }` — Zero-allocation snapshot of atomic `MonitorPlugin` counters.
-- `pub fun MonitorSnapshot.Eq(self, other: MonitorSnapshot) -> Bool` — Returns `true` if all nine counters match exactly.
-- `pub struct MonitorCounters { pub activeSessions: atomic.I64 pub totalAccepted: atomic.I64 pub totalRejected: atomic.I64 pub messagesIn: atomic.I64 pub messagesOut: atomic.I64 pub bytesIn: atomic.I64 pub bytesOut: atomic.I64 pub droppedWrites: atomic.I64 pub decodeErrors: atomic.I64 }` — Lock-free atomic counter block backing `MonitorPlugin`.
+- `pub struct MonitorSnapshot { pub activeSessions: I64 pub totalAccepted: I64 pub totalRejected: I64 pub messagesIn: I64 pub messagesOut: I64 pub bytesIn: I64 pub bytesOut: I64 pub droppedWrites: I64 pub decodeErrors: I64 pub totalErrors: I64 }` — Zero-allocation snapshot of atomic `MonitorPlugin` counters.
+- `pub fun MonitorSnapshot.Eq(self, other: MonitorSnapshot) -> Bool` — Returns `true` if all counters match exactly.
+- `pub struct MonitorCounters { pub activeSessions: atomic.I64 pub totalAccepted: atomic.I64 pub totalRejected: atomic.I64 pub messagesIn: atomic.I64 pub messagesOut: atomic.I64 pub bytesIn: atomic.I64 pub bytesOut: atomic.I64 pub droppedWrites: atomic.I64 pub decodeErrors: atomic.I64 pub totalErrors: atomic.I64 }` — Lock-free atomic counter block backing `MonitorPlugin`.
 - `pub fun MonitorCounters.New() -> ^MonitorCounters` — Allocates a zero-initialized boxed counter block.
 - `pub fun MonitorCounters.Snapshot(self) -> MonitorSnapshot` — Reads all counters atomically with zero heap allocation (`0 B/op`, `0 allocs/op`).
 - `pub struct MonitorPlugin[T] { pub counters: ^MonitorCounters }` — Lock-free observability plugin powered by `core.atomic.I64`.
@@ -95,7 +85,8 @@ Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
 - `pub fun MonitorPlugin.RecordBytesIn(self, n: I64)` — Records raw inbound bytes read from the transport.
 - `pub fun MonitorPlugin.RecordBytesOut(self, n: I64)` — Records raw outbound bytes written to the transport.
 - `pub fun MonitorPlugin.RecordDroppedWrite(self)` — Records a dropped write due to backpressure.
-- `pub fun MonitorPlugin.RecordDecodeError(self)` — Records a decode error.
+- `pub fun MonitorPlugin.RecordDecodeError(self)` — Records a decode error (and increments `totalErrors`).
+- `pub fun MonitorPlugin.RecordError(self)` — Records a general transport/handshake/protocol error.
 - `pub fun MonitorPlugin.AsPlugin(self) -> Plugin[T]` — Converts this monitor into a `Plugin[T]` hook bundle.
 - `pub struct HeartPlugin[T] { /* private fields */ }` — Heartbeat plugin state tracking last inbound activity per session.
 - `pub fun HeartPlugin.New(heartIntervalMs: I64, timeoutMs: I64, sendHeart: Func(Session)->Unit) -> HeartPlugin[T]` — Creates a heartbeat plugin.
@@ -119,39 +110,50 @@ Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
 - `pub fun DelimiterProtocol(delim: Slice[U8], maxFrameBytes: I64) -> Protocol[List[U8]]` — Custom delimiter-separated binary frame protocol (e.g. `\r\n`, `\0`, `0x7E`).
 - `pub fun FixedLengthProtocol(frameLen: I64) -> Protocol[List[U8]]` — Fixed-length binary frame protocol (`frameLen > 0`).
 - `pub fun LineProtocol(maxLineBytes: I64) -> Protocol[String]` — UTF-8 line protocol stripping trailing `\n` or `\r\n`, with strict UTF-8 and length checks.
-- `pub struct QuickServer[T] { /* private fields */ }` — High-level chainable TCP/TLS long-connection server.
+- `pub fun DecodeLengthFramesZeroCopy(rb: ^ReadBuffer, headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64, onFrame: Func(Slice[U8])->Result[Unit,SocketError]) -> Result[I64,SocketError]` — Decodes all complete big-endian length-prefixed frames in `rb` with zero heap allocation.
+- `pub struct SwitchableProtocol[T] { /* private fields */ }` — Thread-safe dynamically switchable protocol wrapper for zero-loss protocol upgrades.
+- `pub fun SwitchableProtocol.New(initial: Protocol[T]) -> SwitchableProtocol[T]` — Creates a `SwitchableProtocol[T]` starting with `initial`.
+- `pub fun SwitchableProtocol.Switch(self, next: Protocol[T])` — Atomically switches the active protocol for subsequent `decode` and `encode` calls.
+- `pub fun SwitchableProtocol.AsProtocol(self) -> Protocol[T]` — Returns a `Protocol[T]` handle that dispatches to the currently active protocol.
+- `pub struct QuickServer[T] { /* private fields */ }` — High-level chainable TCP/TLS/CustomTransport long-connection server.
 - `pub fun QuickServer.New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickServer[T]` — Creates a new `QuickServer` with the given `Protocol[T]` and `MessageProcessor[T]`.
 - `pub fun QuickServer.WithOptions(self, opts: ServerOptions) -> QuickServer[T]` — Replaces server configuration options.
+- `pub fun QuickServer.WithProtocolFactory(self, factory: Func(Session)->Protocol[T]) -> QuickServer[T]` — Constructs a dedicated `Protocol[T]` per accepted session (ideal for `SwitchableProtocol[T]` upgrades).
+- `pub fun QuickServer.WithTransportAdapter(self, handshake: Func(net.TcpStream)->Result[CustomTransport,SocketError]) -> QuickServer[T]` — Installs a pluggable transport handshake adapter (e.g. TLCP, mTLS, or custom framing).
 - `pub fun QuickServer.AddPlugin(self, plugin: Plugin[T]) -> QuickServer[T]` — Appends a plugin to the server's plugin chain.
 - `pub fun QuickServer.WithTls(self, cfg: tls.TlsServerConfig) -> QuickServer[T]` — Enables TLS 1.3 using the provided server certificate and private key config.
 - `pub fun QuickServer.WithHub(self, hub: SessionHub) -> QuickServer[T]` — Attaches a `SessionHub` so closed sessions are automatically removed from all groups.
-- `pub fun QuickServer.WithMonitor(self, monitor: MonitorPlugin[T]) -> QuickServer[T]` — Attaches an external `MonitorPlugin` counter block so all 9 server counters update atomically.
+- `pub fun QuickServer.WithMonitor(self, monitor: MonitorPlugin[T]) -> QuickServer[T]` — Attaches an external `MonitorPlugin` counter block so all counters update atomically.
 - `pub fun QuickServer.Monitor(self) -> MonitorSnapshot` — Returns a zero-allocation snapshot of server-wide atomic counters.
 - `pub fun QuickServer.Counters(self) -> ^MonitorCounters` — Returns the server's shared atomic counter block (for wiring a `MonitorPlugin`).
 - `pub fun QuickServer.Port(self) -> U16` — Returns the bound listening port (`0` before `Listen`).
 - `pub fun QuickServer.ActiveSessions(self) -> I64` — Returns the number of currently active sessions.
 - `pub fun QuickServer.Listen(var self, host: String, port: U16) -> Result[Unit,SocketError]` — Binds and listens on `host:port` (pass `port = 0` for an ephemeral port).
 - `pub fun QuickServer.Start(var self) -> Result[Unit,SocketError]` — Starts the background accept loop (and single idle scanner if configured).
+- `pub fun QuickServer.Serve(var self) -> Result[Unit,SocketError]` — Starts accepting connections and blocks until `Shutdown()` completes.
 - `pub fun QuickServer.Shutdown(var self)` — Gracefully stops accepting new connections, closes active sessions, and waits for cleanup.
 - `pub enum StateEvent { NewSession ReadIdle WriteIdle DecodeError(SocketError) ProcessError(SocketError) InputShutdown SessionClosed }` — Session lifecycle and error events delivered to `MessageProcessor` and `Plugin` chains.
 - `pub struct MessageProcessor[T] { pub process: Func(Session,T)->Unit pub onStateEvent: Func(Session,StateEvent)->Unit }` — Application message handler and lifecycle callback bundle (struct-of-closures).
 - `pub fun MessageProcessor.FromHandler(handler: Func(Session,T)->Unit) -> MessageProcessor[T]` — Creates a `MessageProcessor` with a no-op state event callback.
 - `pub fun NowMs() -> I64` — Monotonic clock helper returning milliseconds.
-- `pub struct Session { /* private fields */ }` — Coroutine-safe handle to an active TCP or TLS session.
-- `pub fun Session.New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: Option[net.TcpStream], counters: Option[^MonitorCounters]) -> Session` — Creates a new boxed session state handle.
+- `pub struct Session { /* private fields */ }` — Coroutine-safe handle to an active TCP, TLS, or custom-transport session.
+- `pub fun Session.New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: Option[net.TcpStream], counters: Option[^MonitorCounters]) -> Session` — Creates a new boxed session state handle (attachments map is allocated lazily).
 - `pub fun Session.Id(self) -> I64` — Returns the unique numeric identifier of this session.
 - `pub fun Session.RemoteAddr(self) -> String` — Returns the remote peer address string (e.g. `"127.0.0.1:54321"`).
-- `pub fun Session.IsTls(self) -> Bool` — Returns `true` if this session runs over TLS 1.3.
+- `pub fun Session.IsTls(self) -> Bool` — Returns `true` if this session runs over TLS 1.3 or a custom encrypted transport.
 - `pub fun Session.IsClosed(self) -> Bool` — Returns `true` once the session has closed or begun closing.
 - `pub fun Session.LastReadMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last inbound read.
 - `pub fun Session.LastWriteMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last outbound write.
 - `pub fun Session.IsReadPaused(self) -> Bool` — Returns `true` if inbound reading is currently paused.
-- `pub fun Session.Write(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
-- `pub fun Session.WriteFlush(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Enqueues raw frame bytes and marks the batch for immediate flushing.
+- `pub fun Session.Write(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Copies and enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
+- `pub fun Session.WriteFlush(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Copies and enqueues raw frame bytes and marks the batch for immediate flushing.
+- `pub fun Session.WriteOwned(self, var buf: List[U8]) -> Result[Unit,SocketError]` — Takes ownership of `buf` and enqueues it with zero payload copying.
+- `pub fun Session.WriteShared(self, shared: SharedBytes) -> Result[Unit,SocketError]` — Enqueues an immutable `SharedBytes` payload with zero copying and zero payload allocation.
+- `pub fun Session.Flush(self, timeoutMs: I64) -> Result[Unit,SocketError]` — Waits (zero polling) until all currently queued outbound writes have been flushed
 - `pub fun Session.PauseRead(self)` — Pauses decoding and delivery of inbound messages for flow control.
 - `pub fun Session.ResumeRead(self)` — Resumes decoding and delivery of inbound messages.
-- `pub fun Session.SetAttachment(self, key: String, val: String)` — Stores a string attachment associated with `key` on this session.
-- `pub fun Session.Attachment(self, key: String) -> Option[String]` — Looks up a previously stored session attachment.
+- `pub fun Session.SetAttachment(self, key: String, val: String)` — Stores a string attachment associated with `key` on this session (lazily allocates map).
+- `pub fun Session.Attachment(self, key: String) -> Option[String]` — Looks up a previously stored session attachment without allocating if unset.
 - `pub fun Session.Close(self, immediate: Bool)` — Closes the session.
 - `pub fun Session.DroppedWrites(self) -> I64` — Returns total messages dropped by backpressure on this session.
 - `pub fun Session.WriteSyscalls(self) -> I64` — Returns total underlying socket `Write` calls made by this session.
@@ -160,7 +162,75 @@ Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
 - `pub fun Session.MarkRead(self, nBytes: I64)` — Records inbound activity timestamp and optional byte counter.
 - `pub fun Session.CheckIdle(self, nowMs: I64, readIdleMs: I64, writeIdleMs: I64) -> AnonPos(Bool,Bool)` — Checks idle thresholds once and returns `(fireReadIdle, fireWriteIdle)` (edge-triggered per idle period).
 - `pub fun DispatchStateEvent[T](session: Session, ev: StateEvent, plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Dispatches `ev` to all plugins followed by `processor.onStateEvent` (never holding locks).
+- `pub const VERSION: String` — Package version matching `lin.toml`.
+- `pub struct CustomTransport { pub readInto: Func(List[U8],I64)->Result[I64,SocketError] pub writeAll: Func(Slice[U8])->Result[Unit,SocketError] pub setReadTimeoutMs: Func(I64)->Unit pub close: Func()->Unit }` — Pluggable encrypted/wrapped stream adapter (e.g. TLCP, mTLS, or custom framing).
 - `pub fun RunPlainSession[T](session: Session, tcp: net.TcpStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a full-duplex plain TCP session with dedicated reader and writer coroutines.
 - `pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
-- `pub const VERSION: String` — Package version matching `lin.toml`.
+- `pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a pluggable `CustomTransport` session in a single-owner protected I/O loop (`--race` clean).
+- `pub struct UdpClient[T] { /* private fields */ }` — High-level connected UDP client backed by Lin's async Netpoller.
+- `pub fun UdpClient.Dial(remoteAddr: String, proto: Protocol[T], readTimeoutMs: I64) -> Result[UdpClient[T],SocketError]` — Binds an ephemeral local socket, connects to `remoteAddr`, and configures `readTimeoutMs`.
+- `pub fun UdpClient.Send(var self, payload: Slice[U8]) -> Result[I64,SocketError]` — Sends a pre-encoded datagram payload to the connected peer.
+- `pub fun UdpClient.RecvRaw(var self, maxBytes: I64) -> Result[List[U8],SocketError]` — Receives up to `maxBytes` raw bytes as the next datagram.
+- `pub fun UdpClient.Recv(var self) -> Result[T,SocketError]` — Receives the next datagram and decodes it using the configured `Protocol[T]`.
+- `pub fun UdpClient.Close(var self)` — Closes the underlying UDP socket (idempotent).
+- `pub struct UdpServer[T] { /* private fields */ }` — Chainable UDP virtual session server with Fail-Closed caps and sharded ordered workers.
+- `pub fun UdpServer.New(addr: String, proto: Protocol[T], opts: UdpOptions) -> UdpServer[T]` — Creates a new `UdpServer[T]` bound to `addr` when `Start()` or `Serve()` is called.
+- `pub fun UdpServer.OnConnect(self, cb: Func(UdpSession)->Unit) -> UdpServer[T]` — Sets the callback invoked once when a new remote UDP peer creates a virtual session.
+- `pub fun UdpServer.OnMessage(self, cb: Func(UdpSession,T)->Unit) -> UdpServer[T]` — Sets the callback invoked for each decoded inbound UDP message.
+- `pub fun UdpServer.OnClose(self, cb: Func(UdpSession)->Unit) -> UdpServer[T]` — Sets the callback invoked once when a virtual session closes or expires by TTL.
+- `pub fun UdpServer.OnError(self, cb: Func(Option[UdpSession],SocketError)->Unit) -> UdpServer[T]` — Sets the callback invoked on decode, socket, or protocol errors.
+- `pub fun UdpServer.Start(var self) -> Result[Unit,SocketError]` — Binds the UDP socket and starts the receiver loop, optional TTL sweeper, and shard workers.
+- `pub fun UdpServer.Serve(var self) -> Result[Unit,SocketError]` — Starts the UDP server and blocks until `Stop()` completes.
+- `pub fun UdpServer.Stop(var self)` — Stops receiving, closes shard workers and socket, and waits for clean shutdown (`<= 250ms`).
+- `pub fun UdpServer.BoundPort(self) -> U16` — Returns the bound local UDP port (`0` before `Start`).
+- `pub fun UdpServer.ActiveSessions(self) -> I64` — Returns the current number of active virtual sessions.
+- `pub fun UdpServer.Snapshot(self) -> MonitorSnapshot` — Returns a zero-allocation snapshot of server-wide atomic counters.
+- `pub fun UdpServer.BroadcastShared(self, shared: SharedBytes) -> I64` — Broadcasts an immutable `SharedBytes` payload to all currently active virtual sessions.
+- `pub fun Fnv1a64(text: String) -> U64` — Computes a 64-bit FNV-1a hash of `text` for deterministic shard routing.
+- `pub struct UdpOptions { pub maxSessions: I64 pub maxDatagramBytes: I64 pub sessionTtlMs: I64 pub sweepIntervalMs: I64 pub recvTimeoutMs: I64 pub workerCount: I64 pub workerQueueCap: I64 pub rateLimitPerSec: I64 }` — Fail-Closed configuration options for `UdpServer[T]`.
+- `pub fun UdpOptions.Validate(self) -> Result[Unit,SocketError]` — Validates all UDP resource budgets before binding or allocating workers.
+- `pub struct UdpSession { /* private fields */ }` — Stateful virtual session handle representing a remote UDP peer (0 idle coroutines per peer).
+- `pub fun UdpSession.Id(self) -> I64` — Returns the unique numeric identifier of this virtual session.
+- `pub fun UdpSession.RemoteAddr(self) -> net.SocketAddr` — Returns the parsed remote peer `SocketAddr`.
+- `pub fun UdpSession.RemoteAddrStr(self) -> String` — Returns the canonical `"host:port"` remote peer string.
+- `pub fun UdpSession.LastActiveMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last received datagram.
+- `pub fun UdpSession.IsClosed(self) -> Bool` — Returns `true` once this virtual session has been closed or evicted.
+- `pub fun UdpSession.Send(self, data: Slice[U8]) -> Result[I64,SocketError]` — Sends `data` to this session's remote peer under the shared `UdpSocket` send lock.
+- `pub fun UdpSession.SendShared(self, shared: SharedBytes) -> Result[I64,SocketError]` — Sends an immutable `SharedBytes` payload to this session's remote peer with zero copying.
+- `pub fun UdpSession.SetAttachment(self, key: String, value: String)` — Stores a string attachment on this session (lazily allocates the backing map).
+- `pub fun UdpSession.Attachment(self, key: String) -> Option[String]` — Looks up a previously stored session attachment without allocating if unset.
+- `pub fun UdpSession.Close(self)` — Closes this virtual session idempotently, removing it from the table and firing `OnClose`.
+- `pub struct SharedBytes { /* private fields */ }` — Immutable shared byte payload for zero-copy fan-out broadcasting.
+- `pub fun SharedBytes.FromOwned(var buf: List[U8]) -> SharedBytes` — Wraps an owned byte buffer into an immutable `SharedBytes` handle (zero copy).
+- `pub fun SharedBytes.FromSlice(data: Slice[U8]) -> SharedBytes` — Copies `data` once into an immutable `SharedBytes` handle.
+- `pub fun SharedBytes.FromString(text: String) -> SharedBytes` — Copies UTF-8 bytes of `text` once into an immutable `SharedBytes` handle.
+- `pub fun SharedBytes.Len(self) -> I64` — Returns the byte length of this payload.
+- `pub fun SharedBytes.IsEmpty(self) -> Bool` — Returns `true` when the payload contains zero bytes.
+- `pub fun SharedBytes.AsSlice(self) -> Slice[U8]` — Returns a read-only zero-copy slice view of the payload.
+- `pub enum WritePayload { Empty Owned(List[U8]) Shared(SharedBytes) }` — Outbound frame payload representation enabling zero-copy single-frame writes.
+- `pub fun WritePayload.Len(self) -> I64` — Returns the byte length of this payload (`0` for `.Empty`).
+- `pub fun WritePayload.AsSlice(self) -> Slice[U8]` — Returns a read-only slice view of this payload.
+- `pub enum WriteBatch { Closed Single(WritePayload, Option[Channel[Bool]]) Coalesced(I64, List[Channel[Bool]]) }` — Drained outbound write batch produced by `WriteBuffer`.
+- `pub struct WriteItem { pub payload: WritePayload pub flush: Bool pub ack: Option[Channel[Bool]] }` — Queued outbound frame item inside `WriteBuffer`.
+- `pub struct WriteBuffer { /* private fields */ }` — Bounded outbound write queue supporting zero-copy single frames, batch coalescing, and backpressure.
+- `pub fun NotifyAck(ack: Option[Channel[Bool]], ok: Bool)` — Signals an optional flush acknowledgement channel (`ok = true` after flush, `false` on error/close).
+- `pub fun NotifyAcks(acks: List[Channel[Bool]], ok: Bool)` — Signals every acknowledgement channel collected in a coalesced batch.
+- `pub fun WriteBuffer.New(queueCap: I64, batchMaxBytes: I64, policy: BackpressurePolicy) -> WriteBuffer` — Creates a handle-backed `WriteBuffer` with bounded queue capacity and batch ceiling.
+- `pub fun WriteBuffer.CloseQueue(self)` — Closes the underlying queue at most once so queued items can drain (or abort).
+- `pub fun WriteBuffer.CloseImmediate(self)` — Requests immediate termination without draining pending items.
+- `pub fun WriteBuffer.IsClosed(self) -> Bool` — Returns `true` if the write queue has been closed.
+- `pub fun WriteBuffer.IsImmediateClosed(self) -> Bool` — Returns `true` if immediate termination was requested.
+- `pub fun WriteBuffer.QueueLen(self) -> I64` — Returns the number of queued items waiting to be drained.
+- `pub fun WriteBuffer.DroppedWrites(self) -> I64` — Returns total messages dropped due to `DropNewest` or `CloseSession` backpressure.
+- `pub fun WriteBuffer.WriteSyscalls(self) -> I64` — Returns total underlying socket `Write` calls issued.
+- `pub fun WriteBuffer.BytesOut(self) -> I64` — Returns total payload bytes flushed to the underlying transport.
+- `pub fun WriteBuffer.RecordSyscall(self, bytes: I64)` — Records a completed underlying write syscall and byte count.
+- `pub fun WriteBuffer.Enqueue(self, data: Slice[U8], flush: Bool) -> Result[Unit,SocketError]` — Copies `data` and enqueues it according to the configured `BackpressurePolicy`.
+- `pub fun WriteBuffer.EnqueueOwned(self, var buf: List[U8], flush: Bool) -> Result[Unit,SocketError]` — Takes ownership of `buf` and enqueues it with zero payload copying.
+- `pub fun WriteBuffer.EnqueueShared(self, shared: SharedBytes, flush: Bool) -> Result[Unit,SocketError]` — Enqueues an immutable `SharedBytes` handle with zero copying and zero payload allocation.
+- `pub fun WriteBuffer.EnqueueFlushAck(self, ch: Channel[Bool]) -> Result[Unit,SocketError]` — Enqueues a zero-byte flush sentinel carrying an acknowledgement channel.
+- `pub fun WriteBuffer.WaitAndDrainWriteBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> WriteBatch` — Blocks until at least one item is ready (or queue closes), returning either a
+- `pub fun WriteBuffer.TryDrainWriteBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> WriteBatch` — Non-blocking drain used by single-owner TLS and `CustomTransport` loops.
+- `pub fun WriteBuffer.WaitAndDrainBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> I64` — Backward-compatible wrapper copying even single items into `batchBuf`.
+- `pub fun WriteBuffer.TryDrainBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> I64` — Backward-compatible non-blocking wrapper copying even single items into `batchBuf`.
 

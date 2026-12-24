@@ -1,0 +1,185 @@
+//! UDP options, deterministic shard hash (`Fnv1a64`), and virtual `UdpSession` handle.
+
+import core.atomic
+import std.net
+
+/// Computes a 64-bit FNV-1a hash of `text` for deterministic shard routing.
+@NoGC
+pub fun Fnv1a64(text: String) -> U64 {
+	let bytes = text.Bytes()
+	var h: U64 = 0xcbf29ce484222325u64
+	var i: I64 = 0
+	for i < bytes.Len() {
+		h = h ^ bytes[i] as U64
+		h = h * 0x100000001b3u64
+		i += 1
+	}
+	h
+}
+
+/// Fail-Closed configuration options for `UdpServer[T]`.
+pub struct UdpOptions {
+	pub maxSessions: I64 = 10_000
+	pub maxDatagramBytes: I64 = 65_535
+	pub sessionTtlMs: I64 = 60_000
+	pub sweepIntervalMs: I64 = 5_000
+	pub recvTimeoutMs: I64 = 200
+	pub workerCount: I64 = 0
+	pub workerQueueCap: I64 = 1_024
+	pub rateLimitPerSec: I64 = 0
+}
+
+def UdpOptions {
+	/// Validates all UDP resource budgets before binding or allocating workers.
+	pub fun Validate(self) -> Unit ! SocketError {
+		if self.maxSessions <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "maxSessions must be > 0"))
+		}
+		if self.maxDatagramBytes <= 0 || self.maxDatagramBytes > 65_535 {
+			return .Err(SocketError.New(.InvalidConfig, "maxDatagramBytes must be in 1..65535"))
+		}
+		if self.sessionTtlMs < 0 {
+			return .Err(SocketError.New(.InvalidConfig, "sessionTtlMs must be >= 0"))
+		}
+		if self.sweepIntervalMs < 0 {
+			return .Err(SocketError.New(.InvalidConfig, "sweepIntervalMs must be >= 0"))
+		}
+		if self.recvTimeoutMs <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "recvTimeoutMs must be > 0"))
+		}
+		if self.workerCount < 0 {
+			return .Err(SocketError.New(.InvalidConfig, "workerCount must be >= 0"))
+		}
+		if self.workerCount > 0 && self.workerQueueCap <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "workerQueueCap must be > 0 when workerCount > 0"))
+		}
+		if self.rateLimitPerSec < 0 {
+			return .Err(SocketError.New(.InvalidConfig, "rateLimitPerSec must be >= 0"))
+		}
+		.Ok(.())
+	}
+}
+
+struct UdpSessionState {
+	id: I64
+	remote: net.SocketAddr
+	remoteStr: String
+	lastActiveMs: atomic.I64
+	closed: atomic.Bool
+	sendMu: Mutex[net.UdpSocket]
+	counters: ^MonitorCounters
+	attachments: Mutex[?Map[String, String]]
+	onCloseHook: (UdpSession) -> Unit
+}
+
+/// Stateful virtual session handle representing a remote UDP peer (0 idle coroutines per peer).
+pub struct UdpSession {
+	state: ^UdpSessionState
+}
+
+def UdpSession {
+	/// Returns the unique numeric identifier of this virtual session.
+	@NoGC
+	pub fun Id(self) -> I64 {
+		(*self.state).id
+	}
+
+	/// Returns the parsed remote peer `SocketAddr`.
+	pub fun RemoteAddr(self) -> net.SocketAddr {
+		(*self.state).remote
+	}
+
+	/// Returns the canonical `"host:port"` remote peer string.
+	pub fun RemoteAddrStr(self) -> String {
+		(*self.state).remoteStr
+	}
+
+	/// Returns the monotonic millisecond timestamp of the last received datagram.
+	@NoGC
+	pub fun LastActiveMs(self) -> I64 {
+		(*self.state).lastActiveMs.Load()
+	}
+
+	/// Returns `true` once this virtual session has been closed or evicted.
+	@NoGC
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).closed.Load()
+	}
+
+	/// Sends `data` to this session's remote peer under the shared `UdpSocket` send lock.
+	pub fun Send(self, data: Slice[U8]) -> I64 ! SocketError {
+		if (*self.state).closed.Load() {
+			return .Err(SocketError.New(.Closed, "udp session is closed"))
+		}
+		let copy = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			copy.AppendSlice(data)
+		}
+		let remote = (*self.state).remote
+		let res = (*self.state).sendMu.With((sock) => { (*sock).SendTo(copy.AsSlice(), remote) })
+		match res {
+			.Ok(n) => {
+				_ = (*(*self.state).counters).messagesOut.FetchAdd(1)
+				_ = (*(*self.state).counters).bytesOut.FetchAdd(n)
+				.Ok(n)
+			}
+			.Err(e) => {
+				_ = (*(*self.state).counters).totalErrors.FetchAdd(1)
+				.Err(SocketError.New(.Io, e.message))
+			}
+		}
+	}
+
+	/// Sends an immutable `SharedBytes` payload to this session's remote peer with zero copying.
+	pub fun SendShared(self, shared: SharedBytes) -> I64 ! SocketError {
+		if (*self.state).closed.Load() {
+			return .Err(SocketError.New(.Closed, "udp session is closed"))
+		}
+		let remote = (*self.state).remote
+		let res = (*self.state).sendMu.With((sock) => { (*sock).SendTo(shared.AsSlice(), remote) })
+		match res {
+			.Ok(n) => {
+				_ = (*(*self.state).counters).messagesOut.FetchAdd(1)
+				_ = (*(*self.state).counters).bytesOut.FetchAdd(n)
+				.Ok(n)
+			}
+			.Err(e) => {
+				_ = (*(*self.state).counters).totalErrors.FetchAdd(1)
+				.Err(SocketError.New(.Io, e.message))
+			}
+		}
+	}
+
+	/// Stores a string attachment on this session (lazily allocates the backing map).
+	pub fun SetAttachment(self, key: String, value: String) {
+		(*self.state).attachments.With((opt) => {
+			match *opt {
+				.Some(m) => {
+					m.Set(key, value)
+				}
+				.None => {
+					let m = Map[String, String].New()
+					m.Set(key, value)
+					*opt = .Some(m)
+				}
+			}
+		})
+	}
+
+	/// Looks up a previously stored session attachment without allocating if unset.
+	pub fun Attachment(self, key: String) -> ?String {
+		(*self.state).attachments.With((opt) => {
+			match *opt {
+				.Some(m) => m.Get(key)
+				.None => .None
+			}
+		})
+	}
+
+	/// Closes this virtual session idempotently, removing it from the table and firing `OnClose`.
+	pub fun Close(self) {
+		if !(*self.state).closed.CompareExchange(false, true) { return }
+		let hook = (*self.state).onCloseHook
+		hook(self)
+	}
+}

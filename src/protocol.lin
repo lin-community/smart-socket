@@ -69,41 +69,14 @@ pub fun LengthFieldProtocol(headerBytes: I64, includeHeaderLen: Bool, maxFrameBy
 
 	Protocol[List[U8]]{
 		decode: (var buf) => {
-			if !validHeader {
-				return .Err(SocketError.New(.InvalidConfig, "headerBytes must be 2 or 4"))
+			let .(bodyOffset, totalLen) = match try buf.PeekLengthField(headerBytes, includeHeaderLen, maxFrameBytes) {
+				.Some(pair) => pair
+				.None => return .Ok(.None)
 			}
-			if maxLen <= 0 {
-				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
-			}
-			if buf.ReadableLen() < headerBytes { return .Ok(.None) }
-			let rawLen: I64 = if headerBytes == 2 {
-				match buf.ReadU16Be() {
-					.Some(v) => v as I64
-					.None => return .Ok(.None)
-				}
-			} else {
-				match buf.ReadU32Be() {
-					.Some(v) => v as I64
-					.None => return .Ok(.None)
-				}
-			}
-			let bodyLen = if includeHeaderLen {
-				if rawLen < headerBytes {
-					return .Err(SocketError.New(.Protocol, "length field smaller than headerBytes"))
-				}
-				rawLen - headerBytes
-			} else {
-				rawLen
-			}
-			if bodyLen > maxLen {
-				return .Err(SocketError.New(.LimitExceeded, "frame length " + bodyLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString()))
-			}
-			let totalLen = headerBytes + bodyLen
-			if buf.ReadableLen() < totalLen { return .Ok(.None) }
-			let slice = buf.ReadableSlice()
+			let bodyLen = totalLen - bodyOffset
 			let out = List[U8].WithCapacity(bodyLen)
 			if bodyLen > 0 {
-				out.AppendSlice(slice[headerBytes..totalLen])
+				out.AppendSlice(buf.PeekSlice(bodyOffset, totalLen))
 			}
 			buf.Consume(totalLen)
 			.Ok(.Some(out))
@@ -276,6 +249,64 @@ pub fun LineProtocol(maxLineBytes: I64) -> Protocol[String] {
 			}
 			out.Push(b'\n')
 			.Ok(.())
+		}
+	}
+}
+
+/// Decodes all complete big-endian length-prefixed frames in `rb` with zero heap allocation.
+///
+/// Calls `onFrame` with a read-only slice view into `rb` for each complete frame before
+/// advancing the read cursor. Returns the number of frames decoded.
+pub fun DecodeLengthFramesZeroCopy(rb: ^ReadBuffer, headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64, onFrame: (Slice[U8]) -> Unit ! SocketError) -> I64 ! SocketError {
+	var count: I64 = 0
+	for true {
+		let pairOpt = try (*rb).PeekLengthField(headerBytes, includeHeaderLen, maxFrameBytes)
+		match pairOpt {
+			.None => break
+			.Some(pair) => {
+				let .(bodyOffset, totalLen) = pair
+				let frame = (*rb).PeekSlice(bodyOffset, totalLen)
+				try onFrame(frame)
+				(*rb).Consume(totalLen)
+				count += 1
+			}
+		}
+	}
+	.Ok(count)
+}
+
+/// Thread-safe dynamically switchable protocol wrapper for zero-loss protocol upgrades.
+///
+/// Because `AsProtocol()` reads the active protocol before every `decode` and `encode`
+/// call (and releases the mutex before invoking it), switching inside `MessageProcessor.process`
+/// cannot deadlock and immediately decodes any sticky bytes already sitting in `ReadBuffer`.
+pub struct SwitchableProtocol[T] {
+	inner: Mutex[Protocol[T]]
+}
+
+def[T] SwitchableProtocol[T] {
+	/// Creates a `SwitchableProtocol[T]` starting with `initial`.
+	pub fun New(initial: Protocol[T]) -> SwitchableProtocol[T] {
+		SwitchableProtocol[T]{ inner: Mutex[Protocol[T]].New(initial) }
+	}
+
+	/// Atomically switches the active protocol for subsequent `decode` and `encode` calls.
+	pub fun Switch(self, next: Protocol[T]) {
+		self.inner.Set(next)
+	}
+
+	/// Returns a `Protocol[T]` handle that dispatches to the currently active protocol.
+	pub fun AsProtocol(self) -> Protocol[T] {
+		let mu = self.inner
+		Protocol[T]{
+			decode: (var buf) => {
+				let dec = mu.With((p) => (*p).decode)
+				dec(var buf)
+			}
+			encode: (msg, var out) => {
+				let enc = mu.With((p) => (*p).encode)
+				enc(msg, var out)
+			}
 		}
 	}
 }

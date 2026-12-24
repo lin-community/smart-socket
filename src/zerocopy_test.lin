@@ -1,0 +1,248 @@
+//! Pure unit tests for `SharedBytes`, `WriteBatch`, SIMD `FindByte`/`FindBytes`,
+//! zero-copy `PeekLengthField`, and lazy `Session` attachments (Spec 60 #2-#5 unit).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.sync
+import std.testing
+
+fun ScalarFindByte(data: Slice[U8], b: U8) -> ?I64 {
+	var i: I64 = 0
+	for i < data.Len() {
+		if data[i] == b { return .Some(i) }
+		i += 1
+	}
+	.None
+}
+
+fun ScalarFindBytes(data: Slice[U8], delim: Slice[U8]) -> ?I64 {
+	let dlen = delim.Len()
+	if dlen == 0 { return .Some(0) }
+	if data.Len() < dlen { return .None }
+	var i: I64 = 0
+	let limit = data.Len() - dlen
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < dlen {
+			if data[i + j] != delim[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return .Some(i) }
+		i += 1
+	}
+	.None
+}
+
+// Spec 60 #3: SIMD FindByte / FindBytes across 0/1/15/16/17/31/32/65 and 16B boundaries.
+@Test
+fun TestSimdFindByteAndFindBytesBoundaries(t: ^testing.Test) {
+	let lens: Array[I64, 8] = [0, 1, 15, 16, 17, 31, 32, 65]
+	var li: I64 = 0
+	for li < lens.Len() {
+		let n = lens[li]
+		let raw = List[U8].WithCapacity(n)
+		var k: I64 = 0
+		for k < n {
+			raw.Push(b'a')
+			k += 1
+		}
+		var rb = ReadBuffer.New(n + 16, n + 64)
+		_ = t.AssertOk(rb.Append(raw.AsSlice()))
+		// Miss case
+		t.AssertNone(rb.FindByte(b'z'))
+		t.AssertNone(rb.FindBytes(b"\r\n\r\n"))
+
+		// Single-byte hit at head, middle, 15/16 boundary, and tail.
+		if n > 0 {
+			let positions = [0, n / 2, n - 1]
+			var pi: I64 = 0
+			for pi < positions.Len() {
+				let pos = positions[pi]
+				let buf = List[U8].WithCapacity(n)
+				var j: I64 = 0
+				for j < n {
+					buf.Push(if j == pos { b'z' } else { b'a' })
+					j += 1
+				}
+				rb.Clear()
+				_ = t.AssertOk(rb.Append(buf.AsSlice()))
+				t.Equal(rb.FindByte(b'z'), ScalarFindByte(buf.AsSlice(), b'z'))
+				pi += 1
+			}
+		}
+
+		// Multi-byte pattern crossing 16B boundaries.
+		if n >= 4 {
+			let starts = [0, n / 2 - 2, n - 4]
+			var si: I64 = 0
+			for si < starts.Len() {
+				let start = if starts[si] < 0 { 0 } else { starts[si] }
+				let buf = List[U8].WithCapacity(n)
+				var j: I64 = 0
+				for j < n {
+					buf.Push(b'x')
+					j += 1
+				}
+				buf[start] = b'\r'
+				buf[start + 1] = b'\n'
+				buf[start + 2] = b'\r'
+				buf[start + 3] = b'\n'
+				rb.Clear()
+				_ = t.AssertOk(rb.Append(buf.AsSlice()))
+				t.Equal(rb.FindBytes(b"\r\n\r\n"), ScalarFindBytes(buf.AsSlice(), b"\r\n\r\n"))
+				si += 1
+			}
+		}
+		li += 1
+	}
+
+	// Non-zero readPos offset check.
+	var rbOff = ReadBuffer.New(128, 256)
+	_ = t.AssertOk(rbOff.Append(b"0123456789abcdefHDR\r\n\r\nTAIL"))
+	rbOff.Consume(5)
+	t.Equal(rbOff.FindByte(b'H'), .Some(11))
+	t.Equal(rbOff.FindBytes(b"\r\n\r\n"), .Some(14))
+	t.Equal(rbOff.FindBytes(b""), .Some(0))
+}
+
+// Spec 60 #4: PeekLengthField half-packet / sticky / LimitExceeded + DecodeLengthFramesZeroCopy.
+@Test
+fun TestPeekLengthFieldAndZeroCopyDecode(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 64)
+	let enc = proto.encode
+	var wire = List[U8].New()
+	var i: I64 = 0
+	for i < 10 {
+		let body = List[U8].New()
+		body.AppendSlice(("item-" + i.ToString()).Bytes())
+		_ = t.AssertOk(enc(body, var wire))
+		i += 1
+	}
+
+	// Half-packet returns None.
+	let rb = box ReadBuffer.New(128, 1024)
+	_ = t.AssertOk((*rb).Append(wire.AsSlice()[0..3]))
+	t.AssertNone(t.AssertOk((*rb).PeekLengthField(4, false, 64)))
+	_ = t.AssertOk((*rb).Append(wire.AsSlice()[3..6]))
+	t.AssertNone(t.AssertOk((*rb).PeekLengthField(4, false, 64)))
+
+	// Append rest and zero-copy decode all 10 frames.
+	_ = t.AssertOk((*rb).Append(wire.AsSlice()[6..wire.Len()]))
+	let seen = box (0 as I64)
+	let decoded = t.AssertOk(DecodeLengthFramesZeroCopy(rb, 4, false, 64, (slice) => {
+		let expected = "item-" + (*seen).ToString()
+		if String.FromBytes(slice) != expected {
+			return .Err(SocketError.New(.Protocol, "mismatch"))
+		}
+		*seen += 1
+		.Ok(.())
+	}))
+	t.Equal(decoded, 10)
+	t.Equal(*seen, 10)
+	t.Equal((*rb).ReadableLen(), 0)
+
+	// Oversized header fails fast with LimitExceeded.
+	let badHdr: Array[U8, 4] = [0u8, 0u8, 0u8, 100u8]
+	_ = t.AssertOk((*rb).Append(badHdr.AsSlice()))
+	let err = t.AssertErr((*rb).PeekLengthField(4, false, 64))
+	t.Equal(err.kind, .LimitExceeded)
+}
+
+// Spec 60 #2 (unit): SharedBytes immutability, WriteBatch.Single zero-copy vs Coalesced, ack sentinel.
+@Test
+fun TestSharedBytesAndWriteBatchZeroCopy(t: ^testing.Test) {
+	let sh = SharedBytes.FromString("hello-shared-payload")
+	t.Equal(sh.Len(), 20)
+	t.Assert(!sh.IsEmpty())
+	t.Equal(String.FromBytes(sh.AsSlice()), "hello-shared-payload")
+
+	var ownedBuf = List[U8].New()
+	ownedBuf.AppendSlice(b"owned-bytes")
+	let shOwned = SharedBytes.FromOwned(var ownedBuf)
+	t.Equal(String.FromBytes(shOwned.AsSlice()), "owned-bytes")
+
+	let wb = WriteBuffer.New(16, 65_536, .Block)
+	_ = t.AssertOk(wb.EnqueueShared(sh, false))
+	var batchBuf = List[U8].New()
+	var carry: ?WriteItem = .None
+	match wb.TryDrainWriteBatch(var batchBuf, var carry) {
+		.Single(payload, ack) => {
+			t.Equal(String.FromBytes(payload.AsSlice()), "hello-shared-payload")
+			t.AssertNone(ack)
+			t.Equal(batchBuf.Len(), 0)
+		}
+		_ => t.Fail("expected WriteBatch.Single without copying into batchBuf")
+	}
+
+	// Coalesce 2 items + flush ack sentinel.
+	var b1 = List[U8].New()
+	b1.AppendSlice(b"AA")
+	let ackCh = Channel[Bool].New(1)
+	_ = t.AssertOk(wb.EnqueueOwned(var b1, false))
+	_ = t.AssertOk(wb.EnqueueShared(SharedBytes.FromString("BB"), false))
+	_ = t.AssertOk(wb.EnqueueFlushAck(ackCh))
+	match wb.TryDrainWriteBatch(var batchBuf, var carry) {
+		.Coalesced(count, acks) => {
+			t.Equal(count, 3)
+			t.Equal(String.FromBytes(batchBuf.AsSlice()), "AABB")
+			t.Equal(acks.Len(), 1)
+			NotifyAcks(acks, true)
+		}
+		_ => t.Fail("expected WriteBatch.Coalesced")
+	}
+	match ackCh.RecvTimeoutMs(200) {
+		.Ok(ok) => t.Assert(ok)
+		_ => t.Fail("expected ack signal")
+	}
+}
+
+// Spec 60 #5: Lazy attachments allocation and concurrent `--race` access.
+@Test
+fun TestSessionLazyAttachmentsConcurrent(t: ^testing.Test) {
+	let sess = Session.New(42, "127.0.0.1:9999", false, ServerOptions{}, .None, .None)
+	t.AssertNone(sess.Attachment("missing"))
+
+	let wg = sync.WaitGroup.New()
+	var i: I64 = 0
+	for i < 8 {
+		let idx = i
+		wg.Add(1)
+		_ = spawn {
+			var k: I64 = 0
+			for k < 50 {
+				sess.SetAttachment("k" + idx.ToString(), "v" + k.ToString())
+				_ = sess.Attachment("k" + idx.ToString())
+				k += 1
+			}
+			wg.Done()
+		}
+		i += 1
+	}
+	wg.Wait()
+	var c: I64 = 0
+	for c < 8 {
+		t.Equal(t.AssertSome(sess.Attachment("k" + c.ToString())), "v49")
+		c += 1
+	}
+}
+
+// Spec 60 #6/#8 (unit): UdpOptions validation and deterministic Fnv1a64 shard hashing.
+@Test
+fun TestUdpOptionsAndFnv1a64(t: ^testing.Test) {
+	let ok = UdpOptions{}
+	_ = t.AssertOk(ok.Validate())
+	let badMax = UdpOptions{ maxSessions: 0 }
+	t.Equal(t.AssertErr(badMax.Validate()).kind, .InvalidConfig)
+	let badDgram = UdpOptions{ maxDatagramBytes: 70_000 }
+	t.Equal(t.AssertErr(badDgram.Validate()).kind, .InvalidConfig)
+	let badQueue = UdpOptions{ workerCount: 4; workerQueueCap: 0 }
+	t.Equal(t.AssertErr(badQueue.Validate()).kind, .InvalidConfig)
+	let h1 = Fnv1a64("127.0.0.1:50000")
+	let h2 = Fnv1a64("127.0.0.1:50000")
+	t.Equal(h1, h2)
+	t.Assert(h1 != Fnv1a64("127.0.0.1:50001"))
+}

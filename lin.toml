@@ -1,8 +1,8 @@
 [package]
 name = "smart-socket"
-version = "0.1.0"
+version = "0.2.0"
 lin = ">=0.21.0"
 entry = "src"
-description = "Pure-Lin minimalist high-performance TCP/TLS long-connection engine: reusable ReadBuffer/WriteBuffer with batch coalescing, closure-struct Protocol codecs, full-duplex sessions, plugin chain, heartbeat/monitor/rate-limiter plugins, and SessionHub broadcasting."
-description_zh = "纯 Lin 极简高性能 TCP/TLS 长连接引擎：可复用 ReadBuffer/WriteBuffer 与自动聚合批量写、闭包结构体 Protocol 编解码器、全双工会话、可插拔插件链、心跳/监控/限流插件与 SessionHub 分组广播。"
+description = "Pure-Lin minimalist high-performance TCP/TLS/UDP long-connection engine: immutable SharedBytes zero-copy broadcasting, SIMD ReadBuffer scanning, zero-alloc PeekLengthField decoding, sharded ordered UDP virtual sessions, type-safe SwitchableProtocol hot upgrades, and pluggable CustomTransport."
+description_zh = "纯 Lin 极简高性能 TCP/TLS/UDP 长连接引擎：不可变 SharedBytes 零拷贝广播、SIMD ReadBuffer 扫描、零分配 PeekLengthField 解码、分片有序 UDP 虚拟会话、类型安全 SwitchableProtocol 动态协议升级与可插拔 CustomTransport。"
 license = "Apache-2.0"

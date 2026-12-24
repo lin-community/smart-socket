@@ -1,4 +1,4 @@
-//! High-level TCP/TLS server with `maxSessions` guard and single-coroutine idle scanner.
+//! High-level TCP/TLS/CustomTransport server with protocol factory hook and idle scanner.
 
 import core.atomic
 import std.net
@@ -8,6 +8,8 @@ import std.tls
 
 struct ServerRuntime[T] {
 	protocol: Protocol[T]
+	protocolFactory: ?((Session) -> Protocol[T])
+	transportAdapter: ?((net.TcpStream) -> CustomTransport ! SocketError)
 	processor: MessageProcessor[T]
 	opts: ServerOptions
 	plugins: List[Plugin[T]]
@@ -22,9 +24,11 @@ struct ServerRuntime[T] {
 	idleStop: Channel[Bool]
 }
 
-/// High-level chainable TCP/TLS long-connection server.
+/// High-level chainable TCP/TLS/CustomTransport long-connection server.
 pub struct QuickServer[T] {
 	protocol: Protocol[T]
+	protocolFactory: ?((Session) -> Protocol[T])
+	transportAdapter: ?((net.TcpStream) -> CustomTransport ! SocketError)
 	processor: MessageProcessor[T]
 	opts: ServerOptions
 	plugins: List[Plugin[T]]
@@ -39,6 +43,8 @@ def[T] QuickServer[T] {
 	pub fun New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickServer[T] {
 		QuickServer[T]{
 			protocol: protocol
+			protocolFactory: .None
+			transportAdapter: .None
 			processor: processor
 			opts: ServerOptions{}
 			plugins: List[Plugin[T]].New()
@@ -53,8 +59,42 @@ def[T] QuickServer[T] {
 	pub fun WithOptions(self, opts: ServerOptions) -> QuickServer[T] {
 		QuickServer[T]{
 			protocol: self.protocol
+			protocolFactory: self.protocolFactory
+			transportAdapter: self.transportAdapter
 			processor: self.processor
 			opts: opts
+			plugins: self.plugins
+			counters: self.counters
+			hub: self.hub
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Constructs a dedicated `Protocol[T]` per accepted session (ideal for `SwitchableProtocol[T]` upgrades).
+	pub fun WithProtocolFactory(self, factory: (Session) -> Protocol[T]) -> QuickServer[T] {
+		QuickServer[T]{
+			protocol: self.protocol
+			protocolFactory: .Some(factory)
+			transportAdapter: self.transportAdapter
+			processor: self.processor
+			opts: self.opts
+			plugins: self.plugins
+			counters: self.counters
+			hub: self.hub
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Installs a pluggable transport handshake adapter (e.g. TLCP, mTLS, or custom framing).
+	pub fun WithTransportAdapter(self, handshake: (net.TcpStream) -> CustomTransport ! SocketError) -> QuickServer[T] {
+		QuickServer[T]{
+			protocol: self.protocol
+			protocolFactory: self.protocolFactory
+			transportAdapter: .Some(handshake)
+			processor: self.processor
+			opts: self.opts
 			plugins: self.plugins
 			counters: self.counters
 			hub: self.hub
@@ -74,6 +114,8 @@ def[T] QuickServer[T] {
 		ps.Push(plugin)
 		QuickServer[T]{
 			protocol: self.protocol
+			protocolFactory: self.protocolFactory
+			transportAdapter: self.transportAdapter
 			processor: self.processor
 			opts: self.opts
 			plugins: ps
@@ -95,6 +137,8 @@ def[T] QuickServer[T] {
 	pub fun WithHub(self, hub: SessionHub) -> QuickServer[T] {
 		QuickServer[T]{
 			protocol: self.protocol
+			protocolFactory: self.protocolFactory
+			transportAdapter: self.transportAdapter
 			processor: self.processor
 			opts: self.opts
 			plugins: self.plugins
@@ -105,10 +149,12 @@ def[T] QuickServer[T] {
 		}
 	}
 
-	/// Attaches an external `MonitorPlugin` counter block so all 9 server counters update atomically.
+	/// Attaches an external `MonitorPlugin` counter block so all counters update atomically.
 	pub fun WithMonitor(self, monitor: MonitorPlugin[T]) -> QuickServer[T] {
 		QuickServer[T]{
 			protocol: self.protocol
+			protocolFactory: self.protocolFactory
+			transportAdapter: self.transportAdapter
 			processor: self.processor
 			opts: self.opts
 			plugins: self.plugins
@@ -132,6 +178,7 @@ def[T] QuickServer[T] {
 			bytesOut: (*self.counters).bytesOut.Load()
 			droppedWrites: (*self.counters).droppedWrites.Load()
 			decodeErrors: (*self.counters).decodeErrors.Load()
+			totalErrors: (*self.counters).totalErrors.Load()
 		}
 	}
 
@@ -169,6 +216,8 @@ def[T] QuickServer[T] {
 		self.boundPort = listener.Port()
 		let runtime = box ServerRuntime[T]{
 			protocol: self.protocol
+			protocolFactory: self.protocolFactory
+			transportAdapter: self.transportAdapter
 			processor: self.processor
 			opts: self.opts
 			plugins: self.plugins
@@ -197,7 +246,6 @@ def[T] QuickServer[T] {
 			.None => return .Err(SocketError.New(.Closed, "server listener is closed"))
 		}
 
-		// Single shared idle-scanner coroutine (only spawned when idle detection is enabled).
 		let scanMs = (*rt).opts.EffectiveIdleScanMs()
 		if scanMs > 0 {
 			(*rt).wg.Add(1)
@@ -208,12 +256,23 @@ def[T] QuickServer[T] {
 			}
 		}
 
-		// Accept loop coroutine.
 		(*rt).wg.Add(1)
 		let acceptRt = rt
 		_ = spawn {
 			RunAcceptLoop(acceptRt, listener)
 			(*acceptRt).wg.Done()
+		}
+		.Ok(.())
+	}
+
+	/// Starts accepting connections and blocks until `Shutdown()` completes.
+	pub fun Serve(var self) -> Unit ! SocketError {
+		try self.Start()
+		match self.rt {
+			.Some(r) => {
+				(*r).wg.Wait()
+			}
+			.None => {}
 		}
 		.Ok(.())
 	}
@@ -233,7 +292,6 @@ def[T] QuickServer[T] {
 			}
 			.None => {}
 		}
-		// Copy active sessions out under lock, then close lock-free.
 		let active = (*rt).sessions.With((m) => {
 			let out = List[Session].New()
 			for _, s in *m {
@@ -298,7 +356,6 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 			.Err(_) => ""
 		}
 
-		// Plugin accept check (lock-free).
 		var accepted = true
 		var pi: I64 = 0
 		for pi < (*rt).plugins.Len() {
@@ -315,7 +372,6 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 			continue
 		}
 
-		// Enforce maxSessions atomically before spawning session coroutines.
 		let cur = (*rt).activeCount.FetchAdd(1)
 		if cur >= (*rt).opts.maxSessions {
 			_ = (*rt).activeCount.FetchSub(1)
@@ -332,10 +388,14 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 		_ = (*(*rt).counters).totalAccepted.FetchAdd(1)
 		_ = (*(*rt).counters).activeSessions.FetchAdd(1)
 
-		let isTls = match (*rt).opts.tlsServer {
+		let hasCustom = match (*rt).transportAdapter {
 			.Some(_) => true
 			.None => false
 		}
+		let isTls = hasCustom || (match (*rt).opts.tlsServer {
+			.Some(_) => true
+			.None => false
+		})
 		let session = Session.New(sid, remote, isTls, (*rt).opts, if isTls { .None } else { .Some(stream) }, .Some((*rt).counters))
 		(*rt).sessions.With((m) => { (*m).Set(sid, session) })
 
@@ -351,22 +411,42 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 
 fun HandleAcceptedConn[T](rt: ^ServerRuntime[T], session: Session, tcp: net.TcpStream) {
 	let sid = session.Id()
-	match (*rt).opts.tlsServer {
-		.Some(tlsCfg) => {
+	let connProto = match (*rt).protocolFactory {
+		.Some(factory) => factory(session)
+		.None => (*rt).protocol
+	}
+	match (*rt).transportAdapter {
+		.Some(adapter) => {
 			var hsTcp = tcp
 			hsTcp.SetReadTimeout(time.Duration.FromSeconds(5))
-			match tls.TlsStream.AcceptWith(hsTcp, tlsCfg) {
-				.Ok(tlsStream) => {
-					RunTlsSession(session, tlsStream, (*rt).opts, (*rt).protocol, (*rt).plugins, (*rt).processor)
+			match adapter(hsTcp) {
+				.Ok(custom) => {
+					RunCustomSession(session, custom, (*rt).opts, connProto, (*rt).plugins, (*rt).processor)
 				}
 				.Err(_) => {
-					_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
+					_ = (*(*rt).counters).totalErrors.FetchAdd(1)
 					hsTcp.Close()
 				}
 			}
 		}
-		.None => {
-			RunPlainSession(session, tcp, (*rt).opts, (*rt).protocol, (*rt).plugins, (*rt).processor)
+		.None => match (*rt).opts.tlsServer {
+			.Some(tlsCfg) => {
+				var hsTcp = tcp
+				hsTcp.SetReadTimeout(time.Duration.FromSeconds(5))
+				match tls.TlsStream.AcceptWith(hsTcp, tlsCfg) {
+					.Ok(tlsStream) => {
+						RunTlsSession(session, tlsStream, (*rt).opts, connProto, (*rt).plugins, (*rt).processor)
+					}
+					.Err(_) => {
+						_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
+						_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+						hsTcp.Close()
+					}
+				}
+			}
+			.None => {
+				RunPlainSession(session, tcp, (*rt).opts, connProto, (*rt).plugins, (*rt).processor)
+			}
 		}
 	}
 	(*rt).sessions.With((m) => {

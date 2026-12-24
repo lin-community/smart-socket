@@ -1,0 +1,421 @@
+//! Immutable `SharedBytes`, zero-copy `WritePayload`/`WriteBatch`, and auto-coalescing `WriteBuffer`.
+
+import core.atomic
+
+/// Immutable shared byte payload for zero-copy fan-out broadcasting.
+///
+/// Takes ownership of its backing bytes at construction and exposes only read-only
+/// views so concurrent sessions can broadcast a single allocation without data races.
+pub struct SharedBytes {
+	data: ^List[U8]
+}
+
+def SharedBytes {
+	/// Wraps an owned byte buffer into an immutable `SharedBytes` handle (zero copy).
+	pub fun FromOwned(var buf: List[U8]) -> SharedBytes {
+		SharedBytes{ data: box buf }
+	}
+
+	/// Copies `data` once into an immutable `SharedBytes` handle.
+	pub fun FromSlice(data: Slice[U8]) -> SharedBytes {
+		let buf = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			buf.AppendSlice(data)
+		}
+		SharedBytes{ data: box buf }
+	}
+
+	/// Copies UTF-8 bytes of `text` once into an immutable `SharedBytes` handle.
+	pub fun FromString(text: String) -> SharedBytes {
+		SharedBytes.FromSlice(text.Bytes())
+	}
+
+	/// Returns the byte length of this payload.
+	@NoGC
+	pub fun Len(self) -> I64 {
+		(*self.data).Len()
+	}
+
+	/// Returns `true` when the payload contains zero bytes.
+	@NoGC
+	pub fun IsEmpty(self) -> Bool {
+		(*self.data).Len() == 0
+	}
+
+	/// Returns a read-only zero-copy slice view of the payload.
+	pub fun AsSlice(self) -> Slice[U8] {
+		(*self.data).AsSlice()
+	}
+}
+
+/// Outbound frame payload representation enabling zero-copy single-frame writes.
+pub enum WritePayload {
+	Empty
+	Owned(List[U8])
+	Shared(SharedBytes)
+}
+
+def WritePayload {
+	/// Returns the byte length of this payload (`0` for `.Empty`).
+	@NoGC
+	pub fun Len(self) -> I64 {
+		match self {
+			.Empty => 0
+			.Owned(buf) => buf.Len()
+			.Shared(sh) => sh.Len()
+		}
+	}
+
+	/// Returns a read-only slice view of this payload.
+	pub fun AsSlice(self) -> Slice[U8] {
+		match self {
+			.Empty => b""
+			.Owned(buf) => buf.AsSlice()
+			.Shared(sh) => sh.AsSlice()
+		}
+	}
+}
+
+/// Drained outbound write batch produced by `WriteBuffer`.
+///
+/// - `.Closed`: queue closed/drained or immediate close requested.
+/// - `.Single(payload, ack)`: single frame written directly from `payload` (0 copy into `batchBuf`).
+/// - `.Coalesced(count, acks)`: `>= 2` frames coalesced into the writer's reusable `batchBuf`.
+pub enum WriteBatch {
+	Closed
+	Single(WritePayload, ?Channel[Bool])
+	Coalesced(I64, List[Channel[Bool]])
+}
+
+/// Queued outbound frame item inside `WriteBuffer`.
+pub struct WriteItem {
+	pub payload: WritePayload
+	pub flush: Bool
+	pub ack: ?Channel[Bool]
+}
+
+struct WriteBufferState {
+	queue: Channel[WriteItem]
+	policy: BackpressurePolicy
+	batchMaxBytes: I64
+	queueClosed: atomic.Bool
+	immediateClose: atomic.Bool
+	droppedWrites: atomic.I64
+	writeSyscalls: atomic.I64
+	bytesOut: atomic.I64
+}
+
+/// Bounded outbound write queue supporting zero-copy single frames, batch coalescing, and backpressure.
+pub struct WriteBuffer {
+	state: ^WriteBufferState
+}
+
+/// Signals an optional flush acknowledgement channel (`ok = true` after flush, `false` on error/close).
+pub fun NotifyAck(ack: ?Channel[Bool], ok: Bool) {
+	match ack {
+		.Some(ch) => {
+			_ = ch.TrySend(ok)
+		}
+		.None => {}
+	}
+}
+
+/// Signals every acknowledgement channel collected in a coalesced batch.
+pub fun NotifyAcks(acks: List[Channel[Bool]], ok: Bool) {
+	var i: I64 = 0
+	for i < acks.Len() {
+		_ = acks[i].TrySend(ok)
+		i += 1
+	}
+}
+
+def WriteBuffer {
+	/// Creates a handle-backed `WriteBuffer` with bounded queue capacity and batch ceiling.
+	pub fun New(queueCap: I64, batchMaxBytes: I64, policy: BackpressurePolicy) -> WriteBuffer {
+		let cap = if queueCap > 0 { queueCap } else { 256 }
+		let batchMax = if batchMaxBytes > 0 { batchMaxBytes } else { 65_536 }
+		let st = box WriteBufferState{
+			queue: Channel[WriteItem].New(cap)
+			policy: policy
+			batchMaxBytes: batchMax
+			queueClosed: atomic.Bool.New(false)
+			immediateClose: atomic.Bool.New(false)
+			droppedWrites: atomic.I64.New(0)
+			writeSyscalls: atomic.I64.New(0)
+			bytesOut: atomic.I64.New(0)
+		}
+		WriteBuffer{ state: st }
+	}
+
+	/// Closes the underlying queue at most once so queued items can drain (or abort).
+	pub fun CloseQueue(self) {
+		if (*self.state).queueClosed.CompareExchange(false, true) {
+			var q = (*self.state).queue
+			q.Close()
+		}
+	}
+
+	/// Requests immediate termination without draining pending items.
+	pub fun CloseImmediate(self) {
+		(*self.state).immediateClose.Store(true)
+		self.CloseQueue()
+	}
+
+	/// Returns `true` if the write queue has been closed.
+	@NoGC
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).queueClosed.Load()
+	}
+
+	/// Returns `true` if immediate termination was requested.
+	@NoGC
+	pub fun IsImmediateClosed(self) -> Bool {
+		(*self.state).immediateClose.Load()
+	}
+
+	/// Returns the number of queued items waiting to be drained.
+	@NoGC
+	pub fun QueueLen(self) -> I64 {
+		(*self.state).queue.Len()
+	}
+
+	/// Returns total messages dropped due to `DropNewest` or `CloseSession` backpressure.
+	@NoGC
+	pub fun DroppedWrites(self) -> I64 {
+		(*self.state).droppedWrites.Load()
+	}
+
+	/// Returns total underlying socket `Write` calls issued.
+	@NoGC
+	pub fun WriteSyscalls(self) -> I64 {
+		(*self.state).writeSyscalls.Load()
+	}
+
+	/// Returns total payload bytes flushed to the underlying transport.
+	@NoGC
+	pub fun BytesOut(self) -> I64 {
+		(*self.state).bytesOut.Load()
+	}
+
+	/// Records a completed underlying write syscall and byte count.
+	@NoGC
+	pub fun RecordSyscall(self, bytes: I64) {
+		_ = (*self.state).writeSyscalls.FetchAdd(1)
+		_ = (*self.state).bytesOut.FetchAdd(bytes)
+	}
+
+	fun EnqueueItem(self, item: WriteItem) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		match (*st).queue.TrySend(item) {
+			.Ok => .Ok(.())
+			.Closed => .Err(SocketError.New(.Closed, "write queue is closed"))
+			.Full => match (*st).policy {
+				.DropNewest => {
+					_ = (*st).droppedWrites.FetchAdd(1)
+					.Err(SocketError.New(.Backpressure, "write queue full: dropped newest"))
+				}
+				.CloseSession => {
+					_ = (*st).droppedWrites.FetchAdd(1)
+					(*st).immediateClose.Store(true)
+					self.CloseQueue()
+					.Err(SocketError.New(.Backpressure, "write queue full: closing slow session"))
+				}
+				.Block => {
+					match (*st).queue <- item {
+						.Ok(_) => .Ok(.())
+						.Err(_) => .Err(SocketError.New(.Closed, "write queue closed while blocked"))
+					}
+				}
+			}
+		}
+	}
+
+	/// Copies `data` and enqueues it according to the configured `BackpressurePolicy`.
+	pub fun Enqueue(self, data: Slice[U8], flush: Bool) -> Unit ! SocketError {
+		let copy = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			copy.AppendSlice(data)
+		}
+		self.EnqueueItem(WriteItem{ payload: .Owned(copy); flush: flush; ack: .None })
+	}
+
+	/// Takes ownership of `buf` and enqueues it with zero payload copying.
+	pub fun EnqueueOwned(self, var buf: List[U8], flush: Bool) -> Unit ! SocketError {
+		self.EnqueueItem(WriteItem{ payload: .Owned(buf); flush: flush; ack: .None })
+	}
+
+	/// Enqueues an immutable `SharedBytes` handle with zero copying and zero payload allocation.
+	pub fun EnqueueShared(self, shared: SharedBytes, flush: Bool) -> Unit ! SocketError {
+		self.EnqueueItem(WriteItem{ payload: .Shared(shared); flush: flush; ack: .None })
+	}
+
+	/// Enqueues a zero-byte flush sentinel carrying an acknowledgement channel.
+	pub fun EnqueueFlushAck(self, ch: Channel[Bool]) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		let item = WriteItem{ payload: .Empty; flush: true; ack: .Some(ch) }
+		match (*st).queue <- item {
+			.Ok(_) => .Ok(.())
+			.Err(_) => .Err(SocketError.New(.Closed, "write queue closed while flushing"))
+		}
+	}
+
+	fun CoalesceFromFirst(self, first: WriteItem, var batchBuf: List[U8], var carry: ?WriteItem) -> WriteBatch {
+		let st = self.state
+		if first.flush { return .Single(first.payload, first.ack) }
+		let firstLen = first.payload.Len()
+		let secondOpt: ?WriteItem = match (*st).queue.TryRecv() {
+			.Ok(next) => .Some(next)
+			.Empty => .None
+			.Closed => .None
+		}
+		let second = match secondOpt {
+			.Some(it) => it
+			.None => return .Single(first.payload, first.ack)
+		}
+		let secondLen = second.payload.Len()
+		if firstLen > 0 && firstLen + secondLen > (*st).batchMaxBytes {
+			carry = .Some(second)
+			return .Single(first.payload, first.ack)
+		}
+
+		// Two or more items ready: coalesce into reusable batchBuf.
+		batchBuf.Clear()
+		if firstLen > 0 {
+			batchBuf.AppendSlice(first.payload.AsSlice())
+		}
+		if secondLen > 0 {
+			batchBuf.AppendSlice(second.payload.AsSlice())
+		}
+		let acks = List[Channel[Bool]].New()
+		match first.ack {
+			.Some(ch) => acks.Push(ch)
+			.None => {}
+		}
+		match second.ack {
+			.Some(ch) => acks.Push(ch)
+			.None => {}
+		}
+		var count: I64 = 2
+		if second.flush { return .Coalesced(count, acks) }
+		for batchBuf.Len() < (*st).batchMaxBytes {
+			if (*st).immediateClose.Load() { break }
+			match (*st).queue.TryRecv() {
+				.Ok(next) => {
+					let nextLen = next.payload.Len()
+					if batchBuf.Len() > 0 && batchBuf.Len() + nextLen > (*st).batchMaxBytes {
+						carry = .Some(next)
+						break
+					}
+					if nextLen > 0 {
+						batchBuf.AppendSlice(next.payload.AsSlice())
+					}
+					match next.ack {
+						.Some(ch) => acks.Push(ch)
+						.None => {}
+					}
+					count += 1
+					if next.flush { break }
+				}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		.Coalesced(count, acks)
+	}
+
+	/// Blocks until at least one item is ready (or queue closes), returning either a
+	/// zero-copy `.Single` payload or a `.Coalesced` batch written into `batchBuf`.
+	pub fun WaitAndDrainWriteBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> WriteBatch {
+		let st = self.state
+		if (*st).immediateClose.Load() {
+			match carry {
+				.Some(it) => NotifyAck(it.ack, false)
+				.None => {}
+			}
+			carry = .None
+			return .Closed
+		}
+		let firstOpt = carry
+		carry = .None
+		let first = match firstOpt {
+			.Some(it) => it
+			.None => match <-(*st).queue {
+				.Some(it) => it
+				.None => return .Closed
+			}
+		}
+		if (*st).immediateClose.Load() {
+			NotifyAck(first.ack, false)
+			return .Closed
+		}
+		self.CoalesceFromFirst(first, var batchBuf, var carry)
+	}
+
+	/// Non-blocking drain used by single-owner TLS and `CustomTransport` loops.
+	pub fun TryDrainWriteBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> WriteBatch {
+		let st = self.state
+		if (*st).immediateClose.Load() {
+			match carry {
+				.Some(it) => NotifyAck(it.ack, false)
+				.None => {}
+			}
+			carry = .None
+			return .Closed
+		}
+		let firstOpt = carry
+		carry = .None
+		let first = match firstOpt {
+			.Some(it) => it
+			.None => match (*st).queue.TryRecv() {
+				.Ok(it) => it
+				.Empty => return .Closed
+				.Closed => return .Closed
+			}
+		}
+		self.CoalesceFromFirst(first, var batchBuf, var carry)
+	}
+
+	/// Backward-compatible wrapper copying even single items into `batchBuf`.
+	pub fun WaitAndDrainBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> I64 {
+		match self.WaitAndDrainWriteBatch(var batchBuf, var carry) {
+			.Closed => 0
+			.Single(payload, ack) => {
+				batchBuf.Clear()
+				if payload.Len() > 0 {
+					batchBuf.AppendSlice(payload.AsSlice())
+				}
+				NotifyAck(ack, true)
+				1
+			}
+			.Coalesced(n, acks) => {
+				NotifyAcks(acks, true)
+				n
+			}
+		}
+	}
+
+	/// Backward-compatible non-blocking wrapper copying even single items into `batchBuf`.
+	pub fun TryDrainBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> I64 {
+		match self.TryDrainWriteBatch(var batchBuf, var carry) {
+			.Closed => 0
+			.Single(payload, ack) => {
+				batchBuf.Clear()
+				if payload.Len() > 0 {
+					batchBuf.AppendSlice(payload.AsSlice())
+				}
+				NotifyAck(ack, true)
+				1
+			}
+			.Coalesced(n, acks) => {
+				NotifyAcks(acks, true)
+				n
+			}
+		}
+	}
+}

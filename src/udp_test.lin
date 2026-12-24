@@ -1,0 +1,222 @@
+//! UDP virtual session engine tests: reuse, TTL eviction, flood cap, ordered shards,
+//! and queue-full backpressure (Spec 60 #6-#10).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.sync
+import std.testing
+import std.time
+
+fun EncodeUdpFrame(proto: Protocol[List[U8]], s: String) -> List[U8] {
+	let body = List[U8].WithCapacity(s.Len())
+	body.AppendSlice(s.Bytes())
+	var out = List[U8].WithCapacity(body.Len() + 4)
+	let enc = proto.encode
+	_ = enc(body, var out)
+	out
+}
+
+// Spec 60 #6: Same remote sending 10 datagrams triggers 1 OnConnect, 10 OnMessage, attachment persists.
+@Test
+fun TestUdpSessionReuseAndAttachment(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 1024)
+	let connects = box atomic.I64.New(0)
+	let messages = box atomic.I64.New(0)
+	let lastCount = box atomic.I64.New(0)
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, UdpOptions{}).OnConnect((s) => {
+		_ = (*connects).FetchAdd(1)
+		s.SetAttachment("tag", "device-1")
+	}).OnMessage((s, msg) => {
+		let n = (*messages).FetchAdd(1) + 1
+		if s.Attachment("tag") == .Some("device-1") {
+			(*lastCount).Store(n)
+		}
+		let reply = EncodeUdpFrame(proto, String.FromBytes(msg.AsSlice()))
+		_ = s.Send(reply.AsSlice())
+	})
+	_ = t.AssertOk(srv.Start())
+	let addr = "127.0.0.1:" + srv.BoundPort().ToString()
+
+	var cli = t.AssertOk(UdpClient[List[U8]].Dial(addr, proto, 2_000))
+	var i: I64 = 0
+	for i < 10 {
+		let wire = EncodeUdpFrame(proto, "pkt-" + i.ToString())
+		_ = t.AssertOk(cli.Send(wire.AsSlice()))
+		let got = t.AssertOk(cli.Recv())
+		t.Equal(String.FromBytes(got.AsSlice()), "pkt-" + i.ToString())
+		i += 1
+	}
+	t.Equal((*connects).Load(), 1)
+	t.Equal((*messages).Load(), 10)
+	t.Equal((*lastCount).Load(), 10)
+	cli.Close()
+	srv.Stop()
+}
+
+// Spec 60 #7: TTL eviction fires OnClose and clears ActiveSessions().
+@Test
+fun TestUdpSessionTtlEviction(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 1024)
+	let closedCh = Channel[Bool].New(2)
+	let opts = UdpOptions{ sessionTtlMs: 80; sweepIntervalMs: 30; recvTimeoutMs: 50 }
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnClose((_s) => {
+		_ = closedCh.TrySend(true)
+	})
+	_ = t.AssertOk(srv.Start())
+	var cli = t.AssertOk(UdpClient[List[U8]].Dial("127.0.0.1:" + srv.BoundPort().ToString(), proto, 1_000))
+	let wire = EncodeUdpFrame(proto, "ping")
+	_ = t.AssertOk(cli.Send(wire.AsSlice()))
+
+	match closedCh.RecvTimeoutMs(1_500) {
+		.Ok(_) => {}
+		_ => t.Fail("expected OnClose after TTL expiration")
+	}
+	t.Equal(srv.ActiveSessions(), 0)
+	cli.Close()
+	srv.Stop()
+}
+
+// Spec 60 #8: maxSessions=3 rejects 4th distinct peer and increments totalRejected.
+@Test
+fun TestUdpFloodCapRejectsFourthPeer(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 1024)
+	let connects = box atomic.I64.New(0)
+	let opts = UdpOptions{ maxSessions: 3; recvTimeoutMs: 50 }
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnConnect((_s) => {
+		_ = (*connects).FetchAdd(1)
+	})
+	_ = t.AssertOk(srv.Start())
+	let addr = "127.0.0.1:" + srv.BoundPort().ToString()
+
+	let clients = List[UdpClient[List[U8]]].New()
+	var i: I64 = 0
+	for i < 4 {
+		var c = t.AssertOk(UdpClient[List[U8]].Dial(addr, proto, 500))
+		let wire = EncodeUdpFrame(proto, "hi-" + i.ToString())
+		_ = t.AssertOk(c.Send(wire.AsSlice()))
+		clients.Push(c)
+		i += 1
+	}
+	time.SleepMillis(100)
+	t.Equal((*connects).Load(), 3)
+	t.Assert(srv.Snapshot().totalRejected >= 1)
+
+	var k: I64 = 0
+	for k < clients.Len() {
+		var c = clients[k]
+		c.Close()
+		k += 1
+	}
+	srv.Stop()
+}
+
+// Spec 60 #9: workerCount=4 keeps single-peer 0..99 strictly ordered + 8 concurrent clients + BroadcastShared.
+@Test
+fun TestUdpShardedWorkersOrderedAndConcurrent(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 1024)
+	let opts = UdpOptions{ workerCount: 4; workerQueueCap: 1_024; recvTimeoutMs: 50 }
+	let seqOrder = Mutex[List[String]].New(List[String].New())
+	let orderDone = Channel[Bool].New(1)
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnMessage((s, msg) => {
+		let text = String.FromBytes(msg.AsSlice())
+		if text.StartsWith("seq-") {
+			let n = seqOrder.With((xs) => {
+				(*xs).Push(text)
+				(*xs).Len()
+			})
+			if n == 100 {
+				_ = orderDone.TrySend(true)
+			}
+		} else {
+			let reply = EncodeUdpFrame(proto, text)
+			_ = s.Send(reply.AsSlice())
+		}
+	})
+	_ = t.AssertOk(srv.Start())
+	let addr = "127.0.0.1:" + srv.BoundPort().ToString()
+
+	var seqCli = t.AssertOk(UdpClient[List[U8]].Dial(addr, proto, 2_000))
+	var i: I64 = 0
+	for i < 100 {
+		let wire = EncodeUdpFrame(proto, "seq-" + i.ToString())
+		_ = t.AssertOk(seqCli.Send(wire.AsSlice()))
+		i += 1
+	}
+	match orderDone.RecvTimeoutMs(3_000) {
+		.Ok(_) => {}
+		_ => t.Fail("did not receive all 100 ordered udp packets")
+	}
+	let gotOrder = seqOrder.Get()
+	t.Equal(gotOrder.Len(), 100)
+	var oi: I64 = 0
+	for oi < gotOrder.Len() {
+		t.Equal(gotOrder[oi], "seq-" + oi.ToString())
+		oi += 1
+	}
+
+	let wg = sync.WaitGroup.New()
+	let echoed = box atomic.I64.New(0)
+	var ci: I64 = 0
+	for ci < 8 {
+		let id = ci
+		wg.Add(1)
+		_ = spawn {
+			match UdpClient[List[U8]].Dial(addr, proto, 2_000) {
+				.Ok(c0) => {
+					var c = c0
+					var j: I64 = 0
+					for j < 10 {
+						let expected = "c" + id.ToString() + "-" + j.ToString()
+						let w = EncodeUdpFrame(proto, expected)
+						_ = c.Send(w.AsSlice())
+						match c.Recv() {
+							.Ok(reply) => {
+								if String.FromBytes(reply.AsSlice()) == expected {
+									_ = (*echoed).FetchAdd(1)
+								}
+							}
+							.Err(_) => {}
+						}
+						j += 1
+					}
+					c.Close()
+				}
+				.Err(_) => {}
+			}
+			wg.Done()
+		}
+		ci += 1
+	}
+	wg.Wait()
+	t.Equal((*echoed).Load(), 80)
+
+	var bcastFrame = EncodeUdpFrame(proto, "BCAST")
+	let bcast = SharedBytes.FromOwned(var bcastFrame)
+	t.Assert(srv.BroadcastShared(bcast) >= 1)
+	seqCli.Close()
+	srv.Stop()
+}
+
+// Spec 60 #10: workerCount=1, workerQueueCap=2 with slow callback drops excess and Stop() <= 250ms.
+@Test
+fun TestUdpQueueFullBackpressureAndFastStop(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 1024)
+	let opts = UdpOptions{ workerCount: 1; workerQueueCap: 2; recvTimeoutMs: 50 }
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnMessage((_s, _msg) => { time.SleepMillis(40) })
+	_ = t.AssertOk(srv.Start())
+	var cli = t.AssertOk(UdpClient[List[U8]].Dial("127.0.0.1:" + srv.BoundPort().ToString(), proto, 500))
+	var i: I64 = 0
+	for i < 20 {
+		let w = EncodeUdpFrame(proto, "burst-" + i.ToString())
+		_ = t.AssertOk(cli.Send(w.AsSlice()))
+		i += 1
+	}
+	time.SleepMillis(20)
+	let stopStart = time.Instant.Now()
+	srv.Stop()
+	let stopMs = stopStart.Elapsed().AsMillis()
+	t.Assert(stopMs <= 250, "udp Stop() took " + stopMs.ToString() + "ms")
+	t.Assert(srv.Snapshot().totalRejected >= 1)
+	cli.Close()
+}
