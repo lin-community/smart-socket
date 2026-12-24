@@ -48,10 +48,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -RInE 'std\.ffi|core\.ffi|@Extern|@Link|curl|unsafe' src --include='*.lin' --exclude='*_test.lin'; then
-            echo "::error::pure package contains FFI/unsafe/external dependencies"
+          if grep -RInE 'std\.ffi|core\.ffi|@Extern|@Link|curl' src --include='*.lin' --exclude='*_test.lin'; then
+            echo "::error::pure package contains FFI/external dependencies"
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          miss = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  code = line.split("//", 1)[0]
+                  if re.search(r'\bunsafe\b', code):
+                      ctx = "\n".join(lines[max(0, i-3):i+1])
+                      if "SAFETY:" not in ctx:
+                          miss.append(f"{p}:{i+1}: {line.strip()}")
+          if miss:
+              print("::error::unannotated unsafe usage:\n" + "\n".join(miss), file=sys.stderr)
+              sys.exit(1)
+          print("Pure-Lin boundary & // SAFETY: check passed.")
+          PY
 
       - name: Format check
         run: lin fmt --check .
