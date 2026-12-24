@@ -1,0 +1,155 @@
+//! Group-based session registry and lock-free fan-out broadcaster.
+
+struct HubState {
+	groups: Map[String, Map[I64, Session]]
+	memberGroups: Map[I64, List[String]]
+}
+
+/// Manages named session groups for encode-once, fan-out-many broadcasting.
+pub struct SessionHub {
+	state: Mutex[HubState]
+}
+
+def SessionHub {
+	/// Creates an empty `SessionHub`.
+	pub fun New() -> SessionHub {
+		let init = HubState{
+			groups: Map[String, Map[I64, Session]].New()
+			memberGroups: Map[I64, List[String]].New()
+		}
+		SessionHub{ state: Mutex[HubState].New(init) }
+	}
+
+	/// Adds `session` to `group` (idempotent).
+	pub fun Join(self, group: String, session: Session) {
+		let sid = session.Id()
+		self.state.With((st) => {
+			var members = (*st).groups.GetOr(group, Map[I64, Session].New())
+			let alreadyIn = members.Has(sid)
+			members.Set(sid, session)
+			(*st).groups.Set(group, members)
+			if !alreadyIn {
+				let gs = (*st).memberGroups.GetOr(sid, List[String].New())
+				gs.Push(group)
+				(*st).memberGroups.Set(sid, gs)
+			}
+		})
+	}
+
+	/// Removes `session` from `group`.
+	pub fun Leave(self, group: String, session: Session) {
+		let sid = session.Id()
+		self.state.With((st) => {
+			match (*st).groups.Get(group) {
+				.Some(members) => {
+					var m = members
+					_ = m.Delete(sid)
+					if m.Len() == 0 {
+						_ = (*st).groups.Delete(group)
+					} else {
+						(*st).groups.Set(group, m)
+					}
+				}
+				.None => {}
+			}
+			match (*st).memberGroups.Get(sid) {
+				.Some(gs) => {
+					let kept = List[String].New()
+					var i: I64 = 0
+					for i < gs.Len() {
+						if gs[i] != group {
+							kept.Push(gs[i])
+						}
+						i += 1
+					}
+					if kept.Len() == 0 {
+						_ = (*st).memberGroups.Delete(sid)
+					} else {
+						(*st).memberGroups.Set(sid, kept)
+					}
+				}
+				.None => {}
+			}
+		})
+	}
+
+	/// Removes session `id` from every group it joined (safe to call on `SessionClosed`).
+	pub fun RemoveSession(self, id: I64) {
+		self.state.With((st) => {
+			let gsOpt = (*st).memberGroups.Get(id)
+			_ = (*st).memberGroups.Delete(id)
+			match gsOpt {
+				.Some(gs) => {
+					var i: I64 = 0
+					for i < gs.Len() {
+						let g = gs[i]
+						match (*st).groups.Get(g) {
+							.Some(members) => {
+								var m = members
+								_ = m.Delete(id)
+								if m.Len() == 0 {
+									_ = (*st).groups.Delete(g)
+								} else {
+									(*st).groups.Set(g, m)
+								}
+							}
+							.None => {}
+						}
+						i += 1
+					}
+				}
+				.None => {}
+			}
+		})
+	}
+
+	/// Fans out a pre-encoded `rawFrame` to every live session in `group`.
+	///
+	/// Snapshots targets under the lock and releases the lock BEFORE writing,
+	/// so slow consumers never block other groups or membership updates.
+	/// Returns the number of sessions that accepted the frame into their queue.
+	pub fun Broadcast(self, group: String, rawFrame: Slice[U8]) -> I64 {
+		let targets = self.state.With((st) => {
+			let out = List[Session].New()
+			match (*st).groups.Get(group) {
+				.Some(members) => {
+					for _, s in members {
+						out.Push(s)
+					}
+				}
+				.None => {}
+			}
+			out
+		})
+		var sent: I64 = 0
+		var i: I64 = 0
+		for i < targets.Len() {
+			let s = targets[i]
+			if !s.IsClosed() {
+				match s.Write(rawFrame) {
+					.Ok(_) => {
+						sent += 1
+					}
+					.Err(_) => {}
+				}
+			}
+			i += 1
+		}
+		sent
+	}
+
+	/// Returns the number of sessions currently in `group`.
+	pub fun GroupLen(self, group: String) -> I64 {
+		self.state.With((st) => {
+			match (*st).groups.Get(group) {
+				.Some(m) => m.Len()
+				.None => 0
+			}
+		})
+	}
+
+	/// Returns the number of non-empty groups managed by this hub.
+	pub fun TotalGroups(self) -> I64 {
+		self.state.With((st) => (*st).groups.Len())
+	}
+}

@@ -1,0 +1,281 @@
+//! Closure-struct `Protocol[T]` abstraction and four built-in codecs.
+//!
+//! Uses struct-of-closures instead of generic traits + `dyn` boxing for zero
+//! vtable overhead and maximum ergonomics on Lin 0.21.0.
+
+/// Framing protocol codec converting between raw `ReadBuffer` bytes and typed messages `T`.
+pub struct Protocol[T] {
+	/// Decodes a single frame from `buf`.
+	///
+	/// - `.Ok(.None)`: incomplete half-packet (buffer cursor MUST stay unchanged).
+	/// - `.Ok(.Some(msg))`: full frame decoded and consumed from `buf`.
+	/// - `.Err(SocketError)`: protocol error (triggers `DecodeError` + close).
+	pub decode: (var ReadBuffer) -> ?T ! SocketError
+
+	/// Encodes `msg` by appending wire bytes to `out`.
+	pub encode: (T, var List[U8]) -> Unit ! SocketError
+}
+
+/// Validates RFC 3629 UTF-8 directly on a byte slice without allocating a `String`.
+@NoGC
+pub fun IsValidUtf8Bytes(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = data[i] as I64
+		if b0 < 0x80 {
+			i += 1
+			continue
+		}
+		if b0 >= 0xC2 && b0 <= 0xDF {
+			if i + 1 >= n { return false }
+			let b1 = data[i + 1] as I64
+			if b1 & 0xC0 != 0x80 { return false }
+			i += 2
+			continue
+		}
+		if b0 >= 0xE0 && b0 <= 0xEF {
+			if i + 2 >= n { return false }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 { return false }
+			if b0 == 0xE0 && b1 < 0xA0 { return false }
+			if b0 == 0xED && b1 >= 0xA0 { return false }
+			i += 3
+			continue
+		}
+		if b0 >= 0xF0 && b0 <= 0xF4 {
+			if i + 3 >= n { return false }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			let b3 = data[i + 3] as I64
+			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return false }
+			if b0 == 0xF0 && b1 < 0x90 { return false }
+			if b0 == 0xF4 && b1 >= 0x90 { return false }
+			i += 4
+			continue
+		}
+		return false
+	}
+	true
+}
+
+/// Big-endian length-prefixed binary frame protocol (`headerBytes = 2` or `4`).
+///
+/// Validates `maxFrameBytes` before allocating any frame buffer.
+pub fun LengthFieldProtocol(headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64) -> Protocol[List[U8]] {
+	let validHeader = headerBytes == 2 || headerBytes == 4
+	let maxLen = if headerBytes == 2 && maxFrameBytes > 65_535 { 65_535 } else { maxFrameBytes }
+
+	Protocol[List[U8]]{
+		decode: (var buf) => {
+			if !validHeader {
+				return .Err(SocketError.New(.InvalidConfig, "headerBytes must be 2 or 4"))
+			}
+			if maxLen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
+			}
+			if buf.ReadableLen() < headerBytes { return .Ok(.None) }
+			let rawLen: I64 = if headerBytes == 2 {
+				match buf.ReadU16Be() {
+					.Some(v) => v as I64
+					.None => return .Ok(.None)
+				}
+			} else {
+				match buf.ReadU32Be() {
+					.Some(v) => v as I64
+					.None => return .Ok(.None)
+				}
+			}
+			let bodyLen = if includeHeaderLen {
+				if rawLen < headerBytes {
+					return .Err(SocketError.New(.Protocol, "length field smaller than headerBytes"))
+				}
+				rawLen - headerBytes
+			} else {
+				rawLen
+			}
+			if bodyLen > maxLen {
+				return .Err(SocketError.New(.LimitExceeded, "frame length " + bodyLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString()))
+			}
+			let totalLen = headerBytes + bodyLen
+			if buf.ReadableLen() < totalLen { return .Ok(.None) }
+			let slice = buf.ReadableSlice()
+			let out = List[U8].WithCapacity(bodyLen)
+			if bodyLen > 0 {
+				out.AppendSlice(slice[headerBytes..totalLen])
+			}
+			buf.Consume(totalLen)
+			.Ok(.Some(out))
+		}
+		encode: (payload, var out) => {
+			if !validHeader {
+				return .Err(SocketError.New(.InvalidConfig, "headerBytes must be 2 or 4"))
+			}
+			if maxLen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
+			}
+			let bodyLen = payload.Len()
+			if bodyLen > maxLen {
+				return .Err(SocketError.New(.LimitExceeded, "payload exceeds maxFrameBytes"))
+			}
+			let wireLen = if includeHeaderLen { bodyLen + headerBytes } else { bodyLen }
+			if headerBytes == 2 {
+				if wireLen > 65_535 {
+					return .Err(SocketError.New(.LimitExceeded, "2-byte length header overflow"))
+				}
+				out.Reserve(2 + bodyLen)
+				out.Push((wireLen >> 8 & 0xFF) as U8)
+				out.Push((wireLen & 0xFF) as U8)
+			} else {
+				out.Reserve(4 + bodyLen)
+				out.Push((wireLen >> 24 & 0xFF) as U8)
+				out.Push((wireLen >> 16 & 0xFF) as U8)
+				out.Push((wireLen >> 8 & 0xFF) as U8)
+				out.Push((wireLen & 0xFF) as U8)
+			}
+			if bodyLen > 0 {
+				out.AppendSlice(payload.AsSlice())
+			}
+			.Ok(.())
+		}
+	}
+}
+
+/// Custom delimiter-separated binary frame protocol (e.g. `\r\n`, `\0`, `0x7E`).
+///
+/// Rejects frames exceeding `maxFrameBytes` even when no delimiter has arrived yet.
+pub fun DelimiterProtocol(delim: Slice[U8], maxFrameBytes: I64) -> Protocol[List[U8]] {
+	let delimOwned = List[U8].WithCapacity(delim.Len())
+	delimOwned.AppendSlice(delim)
+	let dlen = delimOwned.Len()
+
+	Protocol[List[U8]]{
+		decode: (var buf) => {
+			if dlen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "delimiter must not be empty"))
+			}
+			if maxFrameBytes <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
+			}
+			let dslice = delimOwned.AsSlice()
+			let posOpt = if dlen == 1 { buf.FindByte(dslice[0]) } else { buf.FindBytes(dslice) }
+			match posOpt {
+				.Some(idx) => {
+					if idx > maxFrameBytes {
+						return .Err(SocketError.New(.LimitExceeded, "delimited frame exceeds maxFrameBytes"))
+					}
+					let out = List[U8].WithCapacity(idx)
+					if idx > 0 {
+						out.AppendSlice(buf.ReadableSlice()[0..idx])
+					}
+					buf.Consume(idx + dlen)
+					.Ok(.Some(out))
+				}
+				.None => {
+					if buf.ReadableLen() >= maxFrameBytes + dlen {
+						return .Err(SocketError.New(.LimitExceeded, "no delimiter found within maxFrameBytes"))
+					}
+					.Ok(.None)
+				}
+			}
+		}
+		encode: (payload, var out) => {
+			if dlen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "delimiter must not be empty"))
+			}
+			if maxFrameBytes <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
+			}
+			if payload.Len() > maxFrameBytes {
+				return .Err(SocketError.New(.LimitExceeded, "delimited payload exceeds maxFrameBytes"))
+			}
+			out.Reserve(payload.Len() + dlen)
+			if payload.Len() > 0 {
+				out.AppendSlice(payload.AsSlice())
+			}
+			out.AppendSlice(delimOwned.AsSlice())
+			.Ok(.())
+		}
+	}
+}
+
+/// Fixed-length binary frame protocol (`frameLen > 0`).
+pub fun FixedLengthProtocol(frameLen: I64) -> Protocol[List[U8]] {
+	Protocol[List[U8]]{
+		decode: (var buf) => {
+			if frameLen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "frameLen must be > 0"))
+			}
+			if buf.ReadableLen() < frameLen { return .Ok(.None) }
+			let out = List[U8].WithCapacity(frameLen)
+			out.AppendSlice(buf.ReadableSlice()[0..frameLen])
+			buf.Consume(frameLen)
+			.Ok(.Some(out))
+		}
+		encode: (payload, var out) => {
+			if frameLen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "frameLen must be > 0"))
+			}
+			if payload.Len() != frameLen {
+				return .Err(SocketError.New(.InvalidInput, "payload length " + payload.Len().ToString() + " != fixed frameLen " + frameLen.ToString()))
+			}
+			out.AppendSlice(payload.AsSlice())
+			.Ok(.())
+		}
+	}
+}
+
+/// UTF-8 line protocol stripping trailing `\n` or `\r\n`, with strict UTF-8 and length checks.
+pub fun LineProtocol(maxLineBytes: I64) -> Protocol[String] {
+	Protocol[String]{
+		decode: (var buf) => {
+			if maxLineBytes <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxLineBytes must be > 0"))
+			}
+			match buf.FindByte(b'\n') {
+				.Some(nlIdx) => {
+					let contentLen = if nlIdx > 0 {
+						match buf.PeekByte(nlIdx - 1) {
+							.Some(prev) => if prev == b'\r' { nlIdx - 1 } else { nlIdx }
+							.None => nlIdx
+						}
+					} else {
+						0
+					}
+					if contentLen > maxLineBytes {
+						return .Err(SocketError.New(.LimitExceeded, "line length exceeds maxLineBytes"))
+					}
+					let lineBytes = buf.ReadableSlice()[0..contentLen]
+					if !IsValidUtf8Bytes(lineBytes) {
+						return .Err(SocketError.New(.Protocol, "invalid UTF-8 in line frame"))
+					}
+					let line = String.FromBytes(lineBytes)
+					buf.Consume(nlIdx + 1)
+					.Ok(.Some(line))
+				}
+				.None => {
+					if buf.ReadableLen() > maxLineBytes + 1 {
+						return .Err(SocketError.New(.LimitExceeded, "unterminated line exceeds maxLineBytes"))
+					}
+					.Ok(.None)
+				}
+			}
+		}
+		encode: (msg, var out) => {
+			if maxLineBytes <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxLineBytes must be > 0"))
+			}
+			let raw = msg.Bytes()
+			if raw.Len() > maxLineBytes {
+				return .Err(SocketError.New(.LimitExceeded, "line exceeds maxLineBytes"))
+			}
+			out.Reserve(raw.Len() + 1)
+			if raw.Len() > 0 {
+				out.AppendSlice(raw)
+			}
+			out.Push(b'\n')
+			.Ok(.())
+		}
+	}
+}

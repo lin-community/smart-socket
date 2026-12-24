@@ -1,0 +1,44 @@
+//! Minimal client example sending a length-prefixed frame and printing the echo reply.
+
+import smart_socket
+import std.time
+
+pub fun Main() {
+	let proto = smart_socket.LengthFieldProtocol(4, false, 65_536)
+	let done = Channel[String].New(1)
+
+	let processor = smart_socket.MessageProcessor[List[U8]].FromHandler((_s: smart_socket.Session, msg: List[U8]) => {
+		_ = done.TrySend(String.FromBytes(msg.AsSlice()))
+	})
+
+	var client = smart_socket.QuickClient[List[U8]].New(proto, processor)
+	let session = match client.Connect("127.0.0.1:8080") {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	let payload = List[U8].New()
+	payload.AppendSlice(b"hello smart-socket")
+	let wire = List[U8].New()
+	let enc = proto.encode
+	match enc(payload, var wire) {
+		.Ok(_) => {
+			_ = session.Write(wire.AsSlice())
+		}
+		.Err(e) => {
+			Println("encode failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+
+	match done.RecvTimeoutMs(3_000) {
+		.Ok(reply) => Println("echo reply: " + reply)
+		.Empty => Println("timed out waiting for echo reply")
+		.Closed => Println("channel closed")
+	}
+	client.Close()
+}

@@ -1,0 +1,185 @@
+//! Structured errors, backpressure policies, and validated server/client options.
+
+import std.tls
+
+/// Classification of a `smart-socket` error.
+pub enum SocketErrorKind {
+	InvalidConfig
+	InvalidInput
+	LimitExceeded
+	Protocol
+	Backpressure
+	Timeout
+	Closed
+	Tls
+	Io
+}
+
+def SocketErrorKind: Eq, ToString {
+	/// Returns `true` if both error kinds match.
+	@NoGC
+	pub fun Eq(self, other: SocketErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.Backpressure => match other {
+				.Backpressure => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.Tls => match other {
+				.Tls => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidInput => "invalid_input"
+			.LimitExceeded => "limit_exceeded"
+			.Protocol => "protocol"
+			.Backpressure => "backpressure"
+			.Timeout => "timeout"
+			.Closed => "closed"
+			.Tls => "tls"
+			.Io => "io"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and human-readable `message`.
+pub struct SocketError {
+	pub kind: SocketErrorKind
+	pub message: String
+}
+
+def SocketError {
+	/// Creates a new `SocketError` with the specified `kind` and `message`.
+	pub fun New(kind: SocketErrorKind, message: String) -> SocketError {
+		SocketError{ kind: kind; message: message }
+	}
+}
+
+def SocketError: ToString {
+	/// Formats this error as `<kind>: <message>`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Policy applied when a session's bounded `WriteBuffer` queue is full.
+pub enum BackpressurePolicy {
+	Block
+	DropNewest
+	CloseSession
+}
+
+def BackpressurePolicy: Eq {
+	/// Returns `true` if both policies match.
+	@NoGC
+	pub fun Eq(self, other: BackpressurePolicy) -> Bool {
+		match self {
+			.Block => match other {
+				.Block => true
+				_ => false
+			}
+			.DropNewest => match other {
+				.DropNewest => true
+				_ => false
+			}
+			.CloseSession => match other {
+				.CloseSession => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Configuration options for `QuickServer` and `QuickClient` sessions.
+pub struct ServerOptions {
+	pub readBufferBytes: I64 = 16_384
+	pub maxReadBufferBytes: I64 = 1_048_576
+	pub writeQueueCap: I64 = 256
+	pub writeBatchMaxBytes: I64 = 65_536
+	pub maxSessions: I64 = 10_000
+	pub readIdleMs: I64 = 0
+	pub writeIdleMs: I64 = 0
+	pub idleScanMs: I64 = 0
+	pub backpressure: BackpressurePolicy = .Block
+	pub noDelay: Bool = true
+	pub tlsServer: ?tls.TlsServerConfig = .None
+}
+
+def ServerOptions {
+	/// Validates all resource budgets and buffer bounds before allocating or listening.
+	pub fun Validate(self) -> Unit ! SocketError {
+		if self.readBufferBytes <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "readBufferBytes must be > 0"))
+		}
+		if self.maxReadBufferBytes < self.readBufferBytes {
+			return .Err(SocketError.New(.InvalidConfig, "maxReadBufferBytes must be >= readBufferBytes"))
+		}
+		if self.writeQueueCap <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "writeQueueCap must be > 0"))
+		}
+		if self.writeBatchMaxBytes <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "writeBatchMaxBytes must be > 0"))
+		}
+		if self.maxSessions <= 0 {
+			return .Err(SocketError.New(.InvalidConfig, "maxSessions must be > 0"))
+		}
+		if self.readIdleMs < 0 || self.writeIdleMs < 0 || self.idleScanMs < 0 {
+			return .Err(SocketError.New(.InvalidConfig, "idle timeouts must be >= 0"))
+		}
+		.Ok(.())
+	}
+
+	/// Computes the effective idle-scanner interval in milliseconds.
+	pub fun EffectiveIdleScanMs(self) -> I64 {
+		if self.idleScanMs > 0 { return self.idleScanMs }
+		var base: I64 = 0
+		if self.readIdleMs > 0 {
+			base = self.readIdleMs
+		}
+		if self.writeIdleMs > 0 && (base == 0 || self.writeIdleMs < base) {
+			base = self.writeIdleMs
+		}
+		if base <= 0 { return 0 }
+		var step = base / 4
+		if step < 10 {
+			step = 10
+		}
+		if step > 1_000 {
+			step = 1_000
+		}
+		step
+	}
+}

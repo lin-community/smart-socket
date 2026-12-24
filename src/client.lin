@@ -1,0 +1,159 @@
+//! High-level TCP/TLS client sharing the exact same `Protocol[T]` and `Session` engine.
+
+import core.atomic
+import std.net
+import std.sync
+import std.tls
+
+/// High-level chainable TCP/TLS long-connection client.
+pub struct QuickClient[T] {
+	protocol: Protocol[T]
+	processor: MessageProcessor[T]
+	opts: ServerOptions
+	tlsConfig: ?tls.TlsConfig
+	plugins: List[Plugin[T]]
+	nextId: atomic.I64
+	activeSession: ?Session
+	wg: sync.WaitGroup
+}
+
+def[T] QuickClient[T] {
+	/// Creates a new `QuickClient` using `protocol` and `processor`.
+	pub fun New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickClient[T] {
+		QuickClient[T]{
+			protocol: protocol
+			processor: processor
+			opts: ServerOptions{}
+			tlsConfig: .None
+			plugins: List[Plugin[T]].New()
+			nextId: atomic.I64.New(1)
+			activeSession: .None
+			wg: sync.WaitGroup.New()
+		}
+	}
+
+	/// Replaces client session buffer and backpressure options.
+	pub fun WithOptions(self, opts: ServerOptions) -> QuickClient[T] {
+		QuickClient[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: opts
+			tlsConfig: self.tlsConfig
+			plugins: self.plugins
+			nextId: self.nextId
+			activeSession: self.activeSession
+			wg: self.wg
+		}
+	}
+
+	/// Enables TLS 1.3 client handshake using `cfg`.
+	pub fun WithTls(self, cfg: tls.TlsConfig) -> QuickClient[T] {
+		QuickClient[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: self.opts
+			tlsConfig: .Some(cfg)
+			plugins: self.plugins
+			nextId: self.nextId
+			activeSession: self.activeSession
+			wg: self.wg
+		}
+	}
+
+	/// Appends a plugin to the client's plugin chain.
+	pub fun AddPlugin(self, plugin: Plugin[T]) -> QuickClient[T] {
+		let ps = List[Plugin[T]].WithCapacity(self.plugins.Len() + 1)
+		var i: I64 = 0
+		for i < self.plugins.Len() {
+			ps.Push(self.plugins[i])
+			i += 1
+		}
+		ps.Push(plugin)
+		QuickClient[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: self.opts
+			tlsConfig: self.tlsConfig
+			plugins: ps
+			nextId: self.nextId
+			activeSession: self.activeSession
+			wg: self.wg
+		}
+	}
+
+	/// Connects to `addr` (e.g. `"127.0.0.1:8080"` or `"[::1]:443"`), starts session I/O, and returns the `Session`.
+	pub fun Connect(var self, addr: String) -> Session ! SocketError {
+		try self.opts.Validate()
+		let sockAddr = match net.SocketAddr.Parse(addr) {
+			.Some(a) => a
+			.None => return .Err(SocketError.New(.InvalidConfig, "invalid target address: " + addr))
+		}
+		var tcp = match net.TcpStream.Connect(sockAddr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(SocketError.New(.Io, e.message))
+		}
+		if self.opts.noDelay {
+			_ = tcp.SetNoDelay(true)
+		}
+		let sid = self.nextId.FetchAdd(1)
+		let opts = self.opts
+		let proto = self.protocol
+		let proc = self.processor
+		let plugins = self.plugins
+		let wg = self.wg
+
+		match self.tlsConfig {
+			.Some(cfg) => {
+				let tlsStream = match tls.TlsStream.ConnectWith(tcp, cfg) {
+					.Ok(ts) => ts
+					.Err(e) => {
+						tcp.Close()
+						return .Err(SocketError.New(.Tls, e.message))
+					}
+				}
+				let session = Session.New(sid, addr, true, opts, .None, .None)
+				self.activeSession = .Some(session)
+				wg.Add(1)
+				_ = spawn {
+					RunTlsSession(session, tlsStream, opts, proto, plugins, proc)
+					wg.Done()
+				}
+				.Ok(session)
+			}
+			.None => {
+				let session = Session.New(sid, addr, false, opts, .Some(tcp), .None)
+				self.activeSession = .Some(session)
+				wg.Add(1)
+				_ = spawn {
+					RunPlainSession(session, tcp, opts, proto, plugins, proc)
+					wg.Done()
+				}
+				.Ok(session)
+			}
+		}
+	}
+
+	/// Closes the active session immediately and waits for background I/O shutdown.
+	pub fun Close(var self) {
+		match self.activeSession {
+			.Some(s) => {
+				s.Close(true)
+			}
+			.None => {}
+		}
+		self.wg.Wait()
+		self.activeSession = .None
+	}
+
+	/// Gracefully drains pending outbound writes before closing and waiting for shutdown.
+	pub fun CloseGraceful(var self) {
+		match self.activeSession {
+			.Some(s) => {
+				s.Close(false)
+			}
+			.None => {}
+		}
+		self.wg.Wait()
+		self.activeSession = .None
+	}
+}

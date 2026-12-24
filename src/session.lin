@@ -1,0 +1,553 @@
+//! Session lifecycle events, processor callbacks, and dual-mode session loops.
+//!
+//! - Plain TCP sessions run true full-duplex reader + writer coroutines.
+//! - TLS 1.3 sessions run a single-owner protected I/O loop (no concurrent `var self`
+//!   access on `std.tls.TlsStream`, 100% `--race` clean).
+
+import core.atomic
+import std.net
+import std.time
+import std.tls
+
+/// Session lifecycle and error events delivered to `MessageProcessor` and `Plugin` chains.
+pub enum StateEvent {
+	NewSession
+	ReadIdle
+	WriteIdle
+	DecodeError(SocketError)
+	ProcessError(SocketError)
+	InputShutdown
+	SessionClosed
+}
+
+/// Application message handler and lifecycle callback bundle (struct-of-closures).
+pub struct MessageProcessor[T] {
+	pub process: (Session, T) -> Unit
+	pub onStateEvent: (Session, StateEvent) -> Unit
+}
+
+def[T] MessageProcessor[T] {
+	/// Creates a `MessageProcessor` with a no-op state event callback.
+	pub fun FromHandler(handler: (Session, T) -> Unit) -> MessageProcessor[T] {
+		MessageProcessor[T]{ process: handler; onStateEvent: (_s: Session, _ev: StateEvent) => {} }
+	}
+}
+
+/// Monotonic clock helper returning milliseconds.
+@NoGC
+pub fun NowMs() -> I64 {
+	time.NowNanos() / 1_000_000
+}
+
+struct SessionState {
+	id: I64
+	remoteAddr: String
+	isTls: Bool
+	closed: atomic.Bool
+	closing: atomic.Bool
+	paused: atomic.Bool
+	pauseWake: Channel[Bool]
+	lastReadMs: atomic.I64
+	lastWriteMs: atomic.I64
+	readIdleFired: atomic.Bool
+	writeIdleFired: atomic.Bool
+	wb: WriteBuffer
+	tcp: ?net.TcpStream
+	attachments: Mutex[Map[String, String]]
+	counters: ?^MonitorCounters
+}
+
+/// Coroutine-safe handle to an active TCP or TLS session.
+pub struct Session {
+	state: ^SessionState
+}
+
+def Session {
+	/// Creates a new boxed session state handle.
+	pub fun New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: ?net.TcpStream, counters: ?^MonitorCounters) -> Session {
+		let now = NowMs()
+		let wb = WriteBuffer.New(opts.writeQueueCap, opts.writeBatchMaxBytes, opts.backpressure)
+		let st = box SessionState{
+			id: id
+			remoteAddr: remoteAddr
+			isTls: isTls
+			closed: atomic.Bool.New(false)
+			closing: atomic.Bool.New(false)
+			paused: atomic.Bool.New(false)
+			pauseWake: Channel[Bool].New(1)
+			lastReadMs: atomic.I64.New(now)
+			lastWriteMs: atomic.I64.New(now)
+			readIdleFired: atomic.Bool.New(false)
+			writeIdleFired: atomic.Bool.New(false)
+			wb: wb
+			tcp: tcp
+			attachments: Mutex[Map[String, String]].New(Map[String, String].New())
+			counters: counters
+		}
+		Session{ state: st }
+	}
+
+	/// Returns the unique numeric identifier of this session.
+	@NoGC
+	pub fun Id(self) -> I64 {
+		(*self.state).id
+	}
+
+	/// Returns the remote peer address string (e.g. `"127.0.0.1:54321"`).
+	pub fun RemoteAddr(self) -> String {
+		(*self.state).remoteAddr
+	}
+
+	/// Returns `true` if this session runs over TLS 1.3.
+	@NoGC
+	pub fun IsTls(self) -> Bool {
+		(*self.state).isTls
+	}
+
+	/// Returns `true` once the session has closed or begun closing.
+	@NoGC
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).closed.Load() || (*self.state).closing.Load()
+	}
+
+	/// Returns the monotonic millisecond timestamp of the last inbound read.
+	@NoGC
+	pub fun LastReadMs(self) -> I64 {
+		(*self.state).lastReadMs.Load()
+	}
+
+	/// Returns the monotonic millisecond timestamp of the last outbound write.
+	@NoGC
+	pub fun LastWriteMs(self) -> I64 {
+		(*self.state).lastWriteMs.Load()
+	}
+
+	/// Returns `true` if inbound reading is currently paused.
+	@NoGC
+	pub fun IsReadPaused(self) -> Bool {
+		(*self.state).paused.Load()
+	}
+
+	/// Enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
+	pub fun Write(self, data: Slice[U8]) -> Unit ! SocketError {
+		self.WriteInternal(data, false)
+	}
+
+	/// Enqueues raw frame bytes and marks the batch for immediate flushing.
+	pub fun WriteFlush(self, data: Slice[U8]) -> Unit ! SocketError {
+		self.WriteInternal(data, true)
+	}
+
+	fun WriteInternal(self, data: Slice[U8], flush: Bool) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		match (*self.state).wb.Enqueue(data, flush) {
+			.Ok(_) => {
+				(*self.state).lastWriteMs.Store(NowMs())
+				(*self.state).writeIdleFired.Store(false)
+				match (*self.state).counters {
+					.Some(c) => {
+						_ = (*c).messagesOut.FetchAdd(1)
+					}
+					.None => {}
+				}
+				.Ok(.())
+			}
+			.Err(e) => {
+				if e.kind == .Backpressure {
+					match (*self.state).counters {
+						.Some(c) => {
+							_ = (*c).droppedWrites.FetchAdd(1)
+						}
+						.None => {}
+					}
+					if (*self.state).wb.IsImmediateClosed() {
+						self.Close(true)
+					}
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Pauses decoding and delivery of inbound messages for flow control.
+	pub fun PauseRead(self) {
+		(*self.state).paused.Store(true)
+	}
+
+	/// Resumes decoding and delivery of inbound messages.
+	pub fun ResumeRead(self) {
+		(*self.state).paused.Store(false)
+		_ = (*self.state).pauseWake.TrySend(true)
+	}
+
+	/// Stores a string attachment associated with `key` on this session.
+	pub fun SetAttachment(self, key: String, val: String) {
+		(*self.state).attachments.With((m) => { (*m).Set(key, val) })
+	}
+
+	/// Looks up a previously stored session attachment.
+	pub fun Attachment(self, key: String) -> ?String {
+		(*self.state).attachments.With((m) => (*m).Get(key))
+	}
+
+	/// Closes the session.
+	///
+	/// - `immediate = false`: closes the write queue so all queued messages drain before closing TCP.
+	/// - `immediate = true`: aborts pending writes, wakes paused readers, and closes the socket immediately.
+	pub fun Close(self, immediate: Bool) {
+		(*self.state).closing.Store(true)
+		if immediate {
+			(*self.state).closed.Store(true)
+			(*self.state).wb.CloseImmediate()
+			_ = (*self.state).pauseWake.TrySend(true)
+			match (*self.state).tcp {
+				.Some(t) => {
+					var tc = t
+					tc.Close()
+				}
+				.None => {}
+			}
+		} else {
+			(*self.state).wb.CloseQueue()
+			_ = (*self.state).pauseWake.TrySend(true)
+		}
+	}
+
+	/// Returns total messages dropped by backpressure on this session.
+	@NoGC
+	pub fun DroppedWrites(self) -> I64 {
+		(*self.state).wb.DroppedWrites()
+	}
+
+	/// Returns total underlying socket `Write` calls made by this session.
+	@NoGC
+	pub fun WriteSyscalls(self) -> I64 {
+		(*self.state).wb.WriteSyscalls()
+	}
+
+	/// Returns total bytes flushed to the transport by this session.
+	@NoGC
+	pub fun BytesOut(self) -> I64 {
+		(*self.state).wb.BytesOut()
+	}
+
+	/// Returns the current number of pending items in the write queue.
+	@NoGC
+	pub fun QueueLen(self) -> I64 {
+		(*self.state).wb.QueueLen()
+	}
+
+	/// Records inbound activity timestamp and optional byte counter.
+	@NoGC
+	pub fun MarkRead(self, nBytes: I64) {
+		(*self.state).lastReadMs.Store(NowMs())
+		(*self.state).readIdleFired.Store(false)
+		if nBytes > 0 {
+			match (*self.state).counters {
+				.Some(c) => {
+					_ = (*c).bytesIn.FetchAdd(nBytes)
+				}
+				.None => {}
+			}
+		}
+	}
+
+	/// Checks idle thresholds once and returns `(fireReadIdle, fireWriteIdle)` (edge-triggered per idle period).
+	@NoGC
+	pub fun CheckIdle(self, nowMs: I64, readIdleMs: I64, writeIdleMs: I64) -> struct(Bool, Bool) {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+			return .(false, false)
+		}
+		var fireRead = false
+		if readIdleMs > 0 && nowMs - (*self.state).lastReadMs.Load() >= readIdleMs {
+			if (*self.state).readIdleFired.CompareExchange(false, true) {
+				fireRead = true
+			}
+		}
+		var fireWrite = false
+		if writeIdleMs > 0 && nowMs - (*self.state).lastWriteMs.Load() >= writeIdleMs {
+			if (*self.state).writeIdleFired.CompareExchange(false, true) {
+				fireWrite = true
+			}
+		}
+		.(fireRead, fireWrite)
+	}
+}
+
+/// Dispatches `ev` to all plugins followed by `processor.onStateEvent` (never holding locks).
+pub fun DispatchStateEvent[T](session: Session, ev: StateEvent, plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+	var i: I64 = 0
+	for i < plugins.Len() {
+		let cb = plugins[i].onStateEvent
+		cb(session, ev)
+		i += 1
+	}
+	let pcb = processor.onStateEvent
+	pcb(session, ev)
+}
+
+fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 { return false }
+				wb.RecordSyscall(n)
+				match counters {
+					.Some(c) => {
+						_ = (*c).bytesOut.FetchAdd(n)
+					}
+					.None => {}
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WriteAllTlsStream(var stream: tls.TlsStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match stream.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 { return false }
+				wb.RecordSyscall(n)
+				match counters {
+					.Some(c) => {
+						_ = (*c).bytesOut.FetchAdd(n)
+					}
+					.None => {}
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WaitIfPaused(session: Session) -> Bool {
+	let st = session.state
+	for (*st).paused.Load() && !(*st).closed.Load() && !(*st).closing.Load() {
+		_ = (*st).pauseWake.RecvTimeoutMs(200)
+	}
+	!(*st).closed.Load() && !(*st).closing.Load()
+}
+
+fun DeliverDecodedMessages[T](session: Session, var readBuf: ReadBuffer, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) -> Bool {
+	let decFn = protocol.decode
+	let procFn = processor.process
+	for true {
+		if (*session.state).paused.Load() { return true }
+		if (*session.state).closed.Load() { return false }
+		match decFn(var readBuf) {
+			.Ok(optMsg) => match optMsg {
+				.Some(msg) => {
+					match (*session.state).counters {
+						.Some(c) => {
+							_ = (*c).messagesIn.FetchAdd(1)
+						}
+						.None => {}
+					}
+					var allow = true
+					var pi: I64 = 0
+					for pi < plugins.Len() {
+						let pre = plugins[pi].preProcess
+						if !pre(session, msg) {
+							allow = false
+							break
+						}
+						pi += 1
+					}
+					if allow {
+						procFn(session, msg)
+					}
+					if (*session.state).closed.Load() { return false }
+				}
+				.None => return true
+			}
+			.Err(err) => {
+				match (*session.state).counters {
+					.Some(c) => {
+						_ = (*c).decodeErrors.FetchAdd(1)
+					}
+					.None => {}
+				}
+				DispatchStateEvent(session, .DecodeError(err), plugins, processor)
+				session.Close(true)
+				return false
+			}
+		}
+	}
+	true
+}
+
+/// Runs a full-duplex plain TCP session with dedicated reader and writer coroutines.
+pub fun RunPlainSession[T](session: Session, tcp: net.TcpStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+	let wb = (*session.state).wb
+	let counters = (*session.state).counters
+	let batchMax = opts.writeBatchMaxBytes
+
+	// Writer coroutine owns batch buffer and drains WriteBuffer until closed.
+	let writerHandle = spawn {
+		var wtcp = tcp
+		var batchBuf = List[U8].WithCapacity(if batchMax < 65_536 { batchMax } else { 65_536 })
+		var carry: ?WriteItem = .None
+		for true {
+			let nItems = wb.WaitAndDrainBatch(var batchBuf, var carry)
+			if nItems <= 0 { break }
+			if !WriteAllTcpStream(var wtcp, batchBuf.AsSlice(), wb, counters) {
+				(*session.state).closed.Store(true)
+				wb.CloseImmediate()
+				break
+			}
+		}
+		wtcp.Close()
+	}
+
+	DispatchStateEvent(session, .NewSession, plugins, processor)
+
+	var rtcp = tcp
+	var readBuf = ReadBuffer.New(opts.readBufferBytes, opts.maxReadBufferBytes)
+	var firedShutdown = false
+
+	for true {
+		if (*session.state).closed.Load() { break }
+		if (*session.state).paused.Load() {
+			if !WaitIfPaused(session) { break }
+			// Re-check buffered frames after resume before hitting socket Read.
+			if readBuf.ReadableLen() > 0 {
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+				if (*session.state).paused.Load() { continue }
+			}
+		}
+		if (*session.state).closing.Load() { break }
+		match readBuf.ReadFromTcp(var rtcp, opts.readBufferBytes) {
+			.Ok(n) => {
+				if n == 0 {
+					firedShutdown = true
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					break
+				}
+				session.MarkRead(n)
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+			}
+			.Err(err) => {
+				if err.kind == .Timeout { continue }
+				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
+					firedShutdown = true
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				}
+				break
+			}
+		}
+	}
+
+	// Ensure writer drains queued items (if graceful) or exits promptly (if immediate).
+	if !(*session.state).closed.Load() {
+		wb.CloseQueue()
+	}
+	_ = writerHandle.Join()
+	(*session.state).closed.Store(true)
+	_ = firedShutdown
+	DispatchStateEvent(session, .SessionClosed, plugins, processor)
+}
+
+/// Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
+pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+	var ts = stream
+	// Short poll timeout allows outbound writes to flush promptly without concurrent stream access.
+	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
+	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
+
+	let wb = (*session.state).wb
+	let counters = (*session.state).counters
+	let batchMax = opts.writeBatchMaxBytes
+	var batchBuf = List[U8].WithCapacity(if batchMax < 65_536 { batchMax } else { 65_536 })
+	var carry: ?WriteItem = .None
+	var readBuf = ReadBuffer.New(opts.readBufferBytes, opts.maxReadBufferBytes)
+
+	DispatchStateEvent(session, .NewSession, plugins, processor)
+
+	for true {
+		// 1. Drain any pending outbound messages immediately (zero extra wait on request/reply).
+		for true {
+			let nItems = wb.TryDrainBatch(var batchBuf, var carry)
+			if nItems <= 0 { break }
+			if !WriteAllTlsStream(var ts, batchBuf.AsSlice(), wb, counters) {
+				(*session.state).closed.Store(true)
+				wb.CloseImmediate()
+				break
+			}
+		}
+
+		if wb.IsImmediateClosed() || (*session.state).closed.Load() { break }
+		if (*session.state).closing.Load() {
+			// Graceful close: all queued writes have been drained above.
+			break
+		}
+
+		// 2. Respect PauseRead while continuing to drain outbound writes on wake ticks.
+		if (*session.state).paused.Load() {
+			_ = (*session.state).pauseWake.RecvTimeoutMs(pollMs)
+			continue
+		}
+
+		// 3. Deliver any already-buffered frames before blocking on Read; only skip Read
+		// when at least one byte was consumed (otherwise a partial frame would spin forever).
+		if readBuf.ReadableLen() > 0 {
+			let beforeLen = readBuf.ReadableLen()
+			if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+				break
+			}
+			if (*session.state).paused.Load() || (*session.state).closing.Load() || readBuf.ReadableLen() < beforeLen {
+				continue
+			}
+		}
+
+		// 4. Single-owner TLS read.
+		match readBuf.ReadFromTls(var ts, opts.readBufferBytes) {
+			.Ok(n) => {
+				if n == 0 {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					break
+				}
+				session.MarkRead(n)
+				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+					break
+				}
+			}
+			.Err(err) => {
+				if err.kind == .Timeout { continue }
+				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
+					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				}
+				break
+			}
+		}
+	}
+
+	// Final graceful drain if not aborted immediately.
+	if !wb.IsImmediateClosed() {
+		for true {
+			let nItems = wb.TryDrainBatch(var batchBuf, var carry)
+			if nItems <= 0 { break }
+			if !WriteAllTlsStream(var ts, batchBuf.AsSlice(), wb, counters) { break }
+		}
+	}
+
+	wb.CloseQueue()
+	(*session.state).closed.Store(true)
+	ts.Close()
+	DispatchStateEvent(session, .SessionClosed, plugins, processor)
+}

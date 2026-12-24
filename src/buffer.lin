@@ -1,0 +1,460 @@
+//! Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
+
+import core.atomic
+import std.io
+import std.net
+import std.tls
+
+/// Reusable compacting read buffer enforcing a hard `maxBytes` memory budget.
+pub struct ReadBuffer {
+	buf: List[U8]
+	scratch: List[U8]
+	readPos: I64
+	maxBytes: I64
+}
+
+def ReadBuffer {
+	/// Creates a `ReadBuffer` with initial capacity and hard maximum size.
+	pub fun New(initialCap: I64, maxBytes: I64) -> ReadBuffer {
+		let maxB = if maxBytes > 0 { maxBytes } else { 1_048_576 }
+		let initC = if initialCap > 0 {
+			if initialCap > maxB {
+				maxB
+			} else {
+				initialCap
+			}
+		} else {
+			4096
+		}
+		ReadBuffer{
+			buf: List[U8].WithCapacity(initC)
+			scratch: List[U8].New()
+			readPos: 0
+			maxBytes: maxB
+		}
+	}
+
+	/// Creates a `ReadBuffer` bounded by `maxBytes`.
+	pub fun WithMaxBytes(maxBytes: I64) -> ReadBuffer {
+		ReadBuffer.New(4096, maxBytes)
+	}
+
+	/// Returns the number of unread bytes currently buffered.
+	@NoGC
+	pub fun ReadableLen(self) -> I64 {
+		let rem = self.buf.Len() - self.readPos
+		if rem > 0 {
+			rem
+		} else {
+			0
+		}
+	}
+
+	/// Returns the current read cursor offset inside the backing storage.
+	@NoGC
+	pub fun ReadPos(self) -> I64 {
+		self.readPos
+	}
+
+	/// Returns the backing storage capacity in bytes.
+	@NoGC
+	pub fun Capacity(self) -> I64 {
+		self.buf.Cap()
+	}
+
+	/// Returns the configured hard maximum buffer size in bytes.
+	@NoGC
+	pub fun MaxBytes(self) -> I64 {
+		self.maxBytes
+	}
+
+	/// Returns a read-only zero-copy slice of the unread bytes.
+	pub fun ReadableSlice(self) -> Slice[U8] {
+		self.buf.AsSlice()[self.readPos..self.buf.Len()]
+	}
+
+	/// Advances the read cursor by `n` bytes, resetting immediately when drained.
+	pub fun Consume(var self, n: I64) {
+		if n <= 0 { return }
+		let total = self.buf.Len()
+		if self.readPos + n >= total {
+			self.buf.Clear()
+			self.readPos = 0
+		} else {
+			self.readPos += n
+		}
+	}
+
+	/// Shifts unread bytes back to offset `0` using a reusable swap buffer.
+	pub fun Compact(var self) {
+		let total = self.buf.Len()
+		if self.readPos <= 0 { return }
+		if self.readPos >= total {
+			self.buf.Clear()
+			self.readPos = 0
+			return
+		}
+		self.scratch.Clear()
+		self.scratch.AppendSlice(self.buf.AsSlice()[self.readPos..total])
+		let oldBuf = self.buf
+		self.buf = self.scratch
+		self.scratch = oldBuf
+		self.scratch.Clear()
+		self.readPos = 0
+	}
+
+	/// Clears all buffered bytes and resets the read cursor to `0`.
+	pub fun Clear(var self) {
+		self.buf.Clear()
+		self.readPos = 0
+	}
+
+	/// Appends `data` to the buffer after compacting if needed, enforcing `maxBytes`.
+	pub fun Append(var self, data: Slice[U8]) -> Unit ! SocketError {
+		let n = data.Len()
+		if n == 0 { return .Ok(.()) }
+		let readable = self.ReadableLen()
+		if n > self.maxBytes - readable {
+			return .Err(SocketError.New(.LimitExceeded, "read buffer exceeded maxReadBufferBytes"))
+		}
+		if self.readPos == self.buf.Len() {
+			self.buf.Clear()
+			self.readPos = 0
+		} else if self.buf.Len() + n > self.maxBytes || self.readPos > 0 && self.readPos >= self.buf.Cap() / 2 {
+			self.Compact()
+		}
+		self.buf.AppendSlice(data)
+		.Ok(.())
+	}
+
+	/// Prepares free tail space (compacting if needed) and reads directly from `stream`.
+	pub fun ReadFromTcp(var self, var stream: net.TcpStream, maxChunk: I64) -> I64 ! SocketError {
+		if self.readPos == self.buf.Len() {
+			self.buf.Clear()
+			self.readPos = 0
+		} else if self.readPos > 0 && (self.readPos >= self.buf.Cap() / 2 || self.buf.Len() + maxChunk > self.maxBytes) {
+			self.Compact()
+		}
+		let avail = self.maxBytes - self.buf.Len()
+		if avail <= 0 {
+			return .Err(SocketError.New(.LimitExceeded, "read buffer full before socket read"))
+		}
+		let take = if maxChunk > 0 && maxChunk < avail { maxChunk } else { avail }
+		match stream.Read(self.buf, take) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					.Err(SocketError.New(.Timeout, e.message))
+				} else {
+					.Err(SocketError.New(.Io, e.message))
+				}
+			}
+		}
+	}
+
+	/// Prepares free tail space (compacting if needed) and reads directly from a TLS stream.
+	pub fun ReadFromTls(var self, var stream: tls.TlsStream, maxChunk: I64) -> I64 ! SocketError {
+		if self.readPos == self.buf.Len() {
+			self.buf.Clear()
+			self.readPos = 0
+		} else if self.readPos > 0 && (self.readPos >= self.buf.Cap() / 2 || self.buf.Len() + maxChunk > self.maxBytes) {
+			self.Compact()
+		}
+		let avail = self.maxBytes - self.buf.Len()
+		if avail <= 0 {
+			return .Err(SocketError.New(.LimitExceeded, "read buffer full before tls read"))
+		}
+		let take = if maxChunk > 0 && maxChunk < avail { maxChunk } else { avail }
+		match stream.Read(self.buf, take) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					.Err(SocketError.New(.Timeout, e.message))
+				} else {
+					.Err(SocketError.New(.Tls, e.message))
+				}
+			}
+		}
+	}
+
+	/// Returns the byte at relative offset `i` from `readPos`, or `.None` if out of bounds.
+	pub fun PeekByte(self, i: I64) -> ?U8 {
+		if i < 0 || self.readPos + i >= self.buf.Len() { return .None }
+		.Some(self.buf[self.readPos + i])
+	}
+
+	/// Reads a big-endian `U16` at the start of the unread region without consuming bytes.
+	pub fun ReadU16Be(self) -> ?U16 {
+		if self.ReadableLen() < 2 { return .None }
+		let p = self.readPos
+		let v = self.buf[p] as U16 << 8u16 | self.buf[p + 1] as U16
+		.Some(v)
+	}
+
+	/// Reads a big-endian `U32` at the start of the unread region without consuming bytes.
+	pub fun ReadU32Be(self) -> ?U32 {
+		if self.ReadableLen() < 4 { return .None }
+		let p = self.readPos
+		let v = self.buf[p] as U32 << 24u32 | self.buf[p + 1] as U32 << 16u32 | self.buf[p + 2] as U32 << 8u32 | self.buf[p + 3] as U32
+		.Some(v)
+	}
+
+	/// Finds the first relative offset of byte `b` in the unread region.
+	pub fun FindByte(self, b: U8) -> ?I64 {
+		let total = self.buf.Len()
+		var i = self.readPos
+		for i < total {
+			if self.buf[i] == b { return .Some(i - self.readPos) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Finds the first relative offset of `delim` in the unread region.
+	pub fun FindBytes(self, delim: Slice[U8]) -> ?I64 {
+		let dlen = delim.Len()
+		if dlen == 0 { return .Some(0) }
+		let rem = self.ReadableLen()
+		if rem < dlen { return .None }
+		let first = delim[0]
+		let limit = self.readPos + rem - dlen
+		var i = self.readPos
+		for i <= limit {
+			if self.buf[i] == first {
+				var matched = true
+				var j: I64 = 1
+				for j < dlen {
+					if self.buf[i + j] != delim[j] {
+						matched = false
+						break
+					}
+					j += 1
+				}
+				if matched { return .Some(i - self.readPos) }
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Queued outbound frame item inside `WriteBuffer`.
+pub struct WriteItem {
+	pub data: List[U8]
+	pub flush: Bool
+}
+
+struct WriteBufferState {
+	queue: Channel[WriteItem]
+	policy: BackpressurePolicy
+	batchMaxBytes: I64
+	queueClosed: atomic.Bool
+	immediateClose: atomic.Bool
+	droppedWrites: atomic.I64
+	writeSyscalls: atomic.I64
+	bytesOut: atomic.I64
+}
+
+/// Bounded outbound write queue supporting automatic batch coalescing and backpressure.
+pub struct WriteBuffer {
+	state: ^WriteBufferState
+}
+
+def WriteBuffer {
+	/// Creates a handle-backed `WriteBuffer` with bounded queue capacity and batch ceiling.
+	pub fun New(queueCap: I64, batchMaxBytes: I64, policy: BackpressurePolicy) -> WriteBuffer {
+		let cap = if queueCap > 0 { queueCap } else { 256 }
+		let batchMax = if batchMaxBytes > 0 { batchMaxBytes } else { 65_536 }
+		let st = box WriteBufferState{
+			queue: Channel[WriteItem].New(cap)
+			policy: policy
+			batchMaxBytes: batchMax
+			queueClosed: atomic.Bool.New(false)
+			immediateClose: atomic.Bool.New(false)
+			droppedWrites: atomic.I64.New(0)
+			writeSyscalls: atomic.I64.New(0)
+			bytesOut: atomic.I64.New(0)
+		}
+		WriteBuffer{ state: st }
+	}
+
+	/// Closes the underlying queue at most once so queued items can drain (or abort).
+	pub fun CloseQueue(self) {
+		if (*self.state).queueClosed.CompareExchange(false, true) {
+			var q = (*self.state).queue
+			q.Close()
+		}
+	}
+
+	/// Requests immediate termination without draining pending items.
+	pub fun CloseImmediate(self) {
+		(*self.state).immediateClose.Store(true)
+		self.CloseQueue()
+	}
+
+	/// Returns `true` if the write queue has been closed.
+	@NoGC
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).queueClosed.Load()
+	}
+
+	/// Returns `true` if immediate termination was requested.
+	@NoGC
+	pub fun IsImmediateClosed(self) -> Bool {
+		(*self.state).immediateClose.Load()
+	}
+
+	/// Returns the number of queued items waiting to be drained.
+	@NoGC
+	pub fun QueueLen(self) -> I64 {
+		(*self.state).queue.Len()
+	}
+
+	/// Returns total messages dropped due to `DropNewest` or `CloseSession` backpressure.
+	@NoGC
+	pub fun DroppedWrites(self) -> I64 {
+		(*self.state).droppedWrites.Load()
+	}
+
+	/// Returns total underlying socket `Write` calls issued.
+	@NoGC
+	pub fun WriteSyscalls(self) -> I64 {
+		(*self.state).writeSyscalls.Load()
+	}
+
+	/// Returns total payload bytes flushed to the underlying transport.
+	@NoGC
+	pub fun BytesOut(self) -> I64 {
+		(*self.state).bytesOut.Load()
+	}
+
+	/// Records a completed underlying write syscall and byte count.
+	@NoGC
+	pub fun RecordSyscall(self, bytes: I64) {
+		_ = (*self.state).writeSyscalls.FetchAdd(1)
+		_ = (*self.state).bytesOut.FetchAdd(bytes)
+	}
+
+	/// Enqueues `data` according to the configured `BackpressurePolicy`.
+	///
+	/// Returns `.Err(.Backpressure)` when dropped or triggering slow-session closure,
+	/// and `.Err(.Closed)` if closed.
+	pub fun Enqueue(self, data: Slice[U8], flush: Bool) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		let copy = List[U8].WithCapacity(data.Len())
+		copy.AppendSlice(data)
+		let item = WriteItem{ data: copy; flush: flush }
+		match (*st).queue.TrySend(item) {
+			.Ok => .Ok(.())
+			.Closed => .Err(SocketError.New(.Closed, "write queue is closed"))
+			.Full => match (*st).policy {
+				.DropNewest => {
+					_ = (*st).droppedWrites.FetchAdd(1)
+					.Err(SocketError.New(.Backpressure, "write queue full: dropped newest"))
+				}
+				.CloseSession => {
+					_ = (*st).droppedWrites.FetchAdd(1)
+					(*st).immediateClose.Store(true)
+					self.CloseQueue()
+					.Err(SocketError.New(.Backpressure, "write queue full: closing slow session"))
+				}
+				.Block => {
+					match (*st).queue <- item {
+						.Ok(_) => .Ok(.())
+						.Err(_) => .Err(SocketError.New(.Closed, "write queue closed while blocked"))
+					}
+				}
+			}
+		}
+	}
+
+	/// Blocks until at least one item is available (or queue closes), then coalesces
+	/// ready items into `batchBuf` up to `batchMaxBytes`.
+	///
+	/// Returns the number of items coalesced (`0` means queue closed and drained,
+	/// or immediate close was requested).
+	pub fun WaitAndDrainBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> I64 {
+		let st = self.state
+		if (*st).immediateClose.Load() {
+			carry = .None
+			return 0
+		}
+		var firstOpt: ?WriteItem = carry
+		carry = .None
+		let first = match firstOpt {
+			.Some(it) => it
+			.None => match <-(*st).queue {
+				.Some(it) => it
+				.None => return 0
+			}
+		}
+		if (*st).immediateClose.Load() { return 0 }
+		batchBuf.Clear()
+		batchBuf.AppendSlice(first.data.AsSlice())
+		var count: I64 = 1
+		if first.flush { return count }
+		for batchBuf.Len() < (*st).batchMaxBytes {
+			if (*st).immediateClose.Load() { break }
+			match (*st).queue.TryRecv() {
+				.Ok(next) => {
+					let nextLen = next.data.Len()
+					if batchBuf.Len() > 0 && batchBuf.Len() + nextLen > (*st).batchMaxBytes {
+						carry = .Some(next)
+						break
+					}
+					batchBuf.AppendSlice(next.data.AsSlice())
+					count += 1
+					if next.flush { break }
+				}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		count
+	}
+
+	/// Non-blocking drain used by the single-owner TLS loop.
+	/// Returns the number of items coalesced into `batchBuf` (`0` if empty).
+	pub fun TryDrainBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> I64 {
+		let st = self.state
+		if (*st).immediateClose.Load() {
+			carry = .None
+			return 0
+		}
+		var firstOpt: ?WriteItem = carry
+		carry = .None
+		let first = match firstOpt {
+			.Some(it) => it
+			.None => match (*st).queue.TryRecv() {
+				.Ok(it) => it
+				.Empty => return 0
+				.Closed => return 0
+			}
+		}
+		batchBuf.Clear()
+		batchBuf.AppendSlice(first.data.AsSlice())
+		var count: I64 = 1
+		if first.flush { return count }
+		for batchBuf.Len() < (*st).batchMaxBytes {
+			if (*st).immediateClose.Load() { break }
+			match (*st).queue.TryRecv() {
+				.Ok(next) => {
+					let nextLen = next.data.Len()
+					if batchBuf.Len() > 0 && batchBuf.Len() + nextLen > (*st).batchMaxBytes {
+						carry = .Some(next)
+						break
+					}
+					batchBuf.AppendSlice(next.data.AsSlice())
+					count += 1
+					if next.flush { break }
+				}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		count
+	}
+}

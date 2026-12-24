@@ -1,0 +1,10 @@
+//! Pure-Lin minimalist high-performance TCP/TLS long-connection engine.
+//!
+//! Built on Lin's M:N coroutines and netpoller with zero external dependencies
+//! and zero FFI. Provides reusable `ReadBuffer` / `WriteBuffer` with automatic
+//! batch coalescing, closure-struct `Protocol[T]` codecs, dual-mode session
+//! loops (full-duplex plain TCP and single-owner TLS 1.3), composable
+//! `Plugin[T]` hooks, and `SessionHub` group broadcasting.
+
+/// Package version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"

@@ -1,0 +1,383 @@
+//! High-level TCP/TLS server with `maxSessions` guard and single-coroutine idle scanner.
+
+import core.atomic
+import std.net
+import std.sync
+import std.time
+import std.tls
+
+struct ServerRuntime[T] {
+	protocol: Protocol[T]
+	processor: MessageProcessor[T]
+	opts: ServerOptions
+	plugins: List[Plugin[T]]
+	counters: ^MonitorCounters
+	hub: ?SessionHub
+	nextId: atomic.I64
+	activeCount: atomic.I64
+	running: atomic.Bool
+	listener: ?net.TcpListener
+	sessions: Mutex[Map[I64, Session]]
+	wg: sync.WaitGroup
+	idleStop: Channel[Bool]
+}
+
+/// High-level chainable TCP/TLS long-connection server.
+pub struct QuickServer[T] {
+	protocol: Protocol[T]
+	processor: MessageProcessor[T]
+	opts: ServerOptions
+	plugins: List[Plugin[T]]
+	counters: ^MonitorCounters
+	hub: ?SessionHub
+	rt: ?^ServerRuntime[T]
+	boundPort: U16
+}
+
+def[T] QuickServer[T] {
+	/// Creates a new `QuickServer` with the given `Protocol[T]` and `MessageProcessor[T]`.
+	pub fun New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickServer[T] {
+		QuickServer[T]{
+			protocol: protocol
+			processor: processor
+			opts: ServerOptions{}
+			plugins: List[Plugin[T]].New()
+			counters: MonitorCounters.New()
+			hub: .None
+			rt: .None
+			boundPort: 0u16
+		}
+	}
+
+	/// Replaces server configuration options.
+	pub fun WithOptions(self, opts: ServerOptions) -> QuickServer[T] {
+		QuickServer[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: opts
+			plugins: self.plugins
+			counters: self.counters
+			hub: self.hub
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Appends a plugin to the server's plugin chain.
+	pub fun AddPlugin(self, plugin: Plugin[T]) -> QuickServer[T] {
+		let ps = List[Plugin[T]].WithCapacity(self.plugins.Len() + 1)
+		var i: I64 = 0
+		for i < self.plugins.Len() {
+			ps.Push(self.plugins[i])
+			i += 1
+		}
+		ps.Push(plugin)
+		QuickServer[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: self.opts
+			plugins: ps
+			counters: self.counters
+			hub: self.hub
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Enables TLS 1.3 using the provided server certificate and private key config.
+	pub fun WithTls(self, cfg: tls.TlsServerConfig) -> QuickServer[T] {
+		var nextOpts = self.opts
+		nextOpts.tlsServer = .Some(cfg)
+		self.WithOptions(nextOpts)
+	}
+
+	/// Attaches a `SessionHub` so closed sessions are automatically removed from all groups.
+	pub fun WithHub(self, hub: SessionHub) -> QuickServer[T] {
+		QuickServer[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: self.opts
+			plugins: self.plugins
+			counters: self.counters
+			hub: .Some(hub)
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Attaches an external `MonitorPlugin` counter block so all 9 server counters update atomically.
+	pub fun WithMonitor(self, monitor: MonitorPlugin[T]) -> QuickServer[T] {
+		QuickServer[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: self.opts
+			plugins: self.plugins
+			counters: monitor.counters
+			hub: self.hub
+			rt: self.rt
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Returns a zero-allocation snapshot of server-wide atomic counters.
+	@NoGC
+	pub fun Monitor(self) -> MonitorSnapshot {
+		MonitorSnapshot{
+			activeSessions: (*self.counters).activeSessions.Load()
+			totalAccepted: (*self.counters).totalAccepted.Load()
+			totalRejected: (*self.counters).totalRejected.Load()
+			messagesIn: (*self.counters).messagesIn.Load()
+			messagesOut: (*self.counters).messagesOut.Load()
+			bytesIn: (*self.counters).bytesIn.Load()
+			bytesOut: (*self.counters).bytesOut.Load()
+			droppedWrites: (*self.counters).droppedWrites.Load()
+			decodeErrors: (*self.counters).decodeErrors.Load()
+		}
+	}
+
+	/// Returns the server's shared atomic counter block (for wiring a `MonitorPlugin`).
+	pub fun Counters(self) -> ^MonitorCounters {
+		self.counters
+	}
+
+	/// Returns the bound listening port (`0` before `Listen`).
+	@NoGC
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	/// Returns the number of currently active sessions.
+	@NoGC
+	pub fun ActiveSessions(self) -> I64 {
+		match self.rt {
+			.Some(r) => (*r).activeCount.Load()
+			.None => 0
+		}
+	}
+
+	/// Binds and listens on `host:port` (pass `port = 0` for an ephemeral port).
+	pub fun Listen(var self, host: String, port: U16) -> Unit ! SocketError {
+		try self.opts.Validate()
+		let addr = match net.SocketAddr.FromHostPort(host, port) {
+			.Some(a) => a
+			.None => return .Err(SocketError.New(.InvalidConfig, "invalid bind address: " + host))
+		}
+		let listener = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(SocketError.New(.Io, e.message))
+		}
+		self.boundPort = listener.Port()
+		let runtime = box ServerRuntime[T]{
+			protocol: self.protocol
+			processor: self.processor
+			opts: self.opts
+			plugins: self.plugins
+			counters: self.counters
+			hub: self.hub
+			nextId: atomic.I64.New(1)
+			activeCount: atomic.I64.New(0)
+			running: atomic.Bool.New(true)
+			listener: .Some(listener)
+			sessions: Mutex[Map[I64, Session]].New(Map[I64, Session].New())
+			wg: sync.WaitGroup.New()
+			idleStop: Channel[Bool].New(1)
+		}
+		self.rt = .Some(runtime)
+		.Ok(.())
+	}
+
+	/// Starts the background accept loop (and single idle scanner if configured).
+	pub fun Start(var self) -> Unit ! SocketError {
+		let rt = match self.rt {
+			.Some(r) => r
+			.None => return .Err(SocketError.New(.InvalidConfig, "call Listen before Start"))
+		}
+		let listener = match (*rt).listener {
+			.Some(l) => l
+			.None => return .Err(SocketError.New(.Closed, "server listener is closed"))
+		}
+
+		// Single shared idle-scanner coroutine (only spawned when idle detection is enabled).
+		let scanMs = (*rt).opts.EffectiveIdleScanMs()
+		if scanMs > 0 {
+			(*rt).wg.Add(1)
+			let idleRt = rt
+			_ = spawn {
+				RunIdleScanner(idleRt, scanMs)
+				(*idleRt).wg.Done()
+			}
+		}
+
+		// Accept loop coroutine.
+		(*rt).wg.Add(1)
+		let acceptRt = rt
+		_ = spawn {
+			RunAcceptLoop(acceptRt, listener)
+			(*acceptRt).wg.Done()
+		}
+		.Ok(.())
+	}
+
+	/// Gracefully stops accepting new connections, closes active sessions, and waits for cleanup.
+	pub fun Shutdown(var self) {
+		let rt = match self.rt {
+			.Some(r) => r
+			.None => return
+		}
+		if !(*rt).running.CompareExchange(true, false) { return }
+		_ = (*rt).idleStop.TrySend(true)
+		match (*rt).listener {
+			.Some(l) => {
+				var lc = l
+				lc.Close()
+			}
+			.None => {}
+		}
+		// Copy active sessions out under lock, then close lock-free.
+		let active = (*rt).sessions.With((m) => {
+			let out = List[Session].New()
+			for _, s in *m {
+				out.Push(s)
+			}
+			out
+		})
+		var i: I64 = 0
+		for i < active.Len() {
+			active[i].Close(true)
+			i += 1
+		}
+		(*rt).wg.Wait()
+	}
+}
+
+fun RunIdleScanner[T](rt: ^ServerRuntime[T], scanMs: I64) {
+	let readIdleMs = (*rt).opts.readIdleMs
+	let writeIdleMs = (*rt).opts.writeIdleMs
+	for (*rt).running.Load() {
+		match (*rt).idleStop.RecvTimeoutMs(scanMs) {
+			.Ok(_) => break
+			.Closed => break
+			.Empty => {}
+		}
+		if !(*rt).running.Load() { break }
+		let snapshot = (*rt).sessions.With((m) => {
+			let out = List[Session].New()
+			for _, s in *m {
+				out.Push(s)
+			}
+			out
+		})
+		let now = NowMs()
+		var i: I64 = 0
+		for i < snapshot.Len() {
+			let s = snapshot[i]
+			let .(fireRead, fireWrite) = s.CheckIdle(now, readIdleMs, writeIdleMs)
+			if fireRead {
+				DispatchStateEvent(s, .ReadIdle, (*rt).plugins, (*rt).processor)
+			}
+			if fireWrite {
+				DispatchStateEvent(s, .WriteIdle, (*rt).plugins, (*rt).processor)
+			}
+			i += 1
+		}
+	}
+}
+
+fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
+	for (*rt).running.Load() {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => {
+				if !(*rt).running.Load() { break }
+				continue
+			}
+		}
+		var stream = tcp
+		let remote = match stream.PeerAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => ""
+		}
+
+		// Plugin accept check (lock-free).
+		var accepted = true
+		var pi: I64 = 0
+		for pi < (*rt).plugins.Len() {
+			let sa = (*rt).plugins[pi].shouldAccept
+			if !sa(remote) {
+				accepted = false
+				break
+			}
+			pi += 1
+		}
+		if !accepted {
+			_ = (*(*rt).counters).totalRejected.FetchAdd(1)
+			stream.Close()
+			continue
+		}
+
+		// Enforce maxSessions atomically before spawning session coroutines.
+		let cur = (*rt).activeCount.FetchAdd(1)
+		if cur >= (*rt).opts.maxSessions {
+			_ = (*rt).activeCount.FetchSub(1)
+			_ = (*(*rt).counters).totalRejected.FetchAdd(1)
+			stream.Close()
+			continue
+		}
+
+		if (*rt).opts.noDelay {
+			_ = stream.SetNoDelay(true)
+		}
+
+		let sid = (*rt).nextId.FetchAdd(1)
+		_ = (*(*rt).counters).totalAccepted.FetchAdd(1)
+		_ = (*(*rt).counters).activeSessions.FetchAdd(1)
+
+		let isTls = match (*rt).opts.tlsServer {
+			.Some(_) => true
+			.None => false
+		}
+		let session = Session.New(sid, remote, isTls, (*rt).opts, if isTls { .None } else { .Some(stream) }, .Some((*rt).counters))
+		(*rt).sessions.With((m) => { (*m).Set(sid, session) })
+
+		(*rt).wg.Add(1)
+		let connRt = rt
+		let connStream = stream
+		_ = spawn {
+			HandleAcceptedConn(connRt, session, connStream)
+			(*connRt).wg.Done()
+		}
+	}
+}
+
+fun HandleAcceptedConn[T](rt: ^ServerRuntime[T], session: Session, tcp: net.TcpStream) {
+	let sid = session.Id()
+	match (*rt).opts.tlsServer {
+		.Some(tlsCfg) => {
+			var hsTcp = tcp
+			hsTcp.SetReadTimeout(time.Duration.FromSeconds(5))
+			match tls.TlsStream.AcceptWith(hsTcp, tlsCfg) {
+				.Ok(tlsStream) => {
+					RunTlsSession(session, tlsStream, (*rt).opts, (*rt).protocol, (*rt).plugins, (*rt).processor)
+				}
+				.Err(_) => {
+					_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
+					hsTcp.Close()
+				}
+			}
+		}
+		.None => {
+			RunPlainSession(session, tcp, (*rt).opts, (*rt).protocol, (*rt).plugins, (*rt).processor)
+		}
+	}
+	(*rt).sessions.With((m) => {
+		_ = (*m).Delete(sid)
+	})
+	match (*rt).hub {
+		.Some(h) => {
+			h.RemoveSession(sid)
+		}
+		.None => {}
+	}
+	_ = (*(*rt).counters).activeSessions.FetchSub(1)
+	_ = (*rt).activeCount.FetchSub(1)
+}

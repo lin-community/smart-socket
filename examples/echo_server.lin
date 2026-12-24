@@ -1,0 +1,51 @@
+//! Minimal echo server example using `LengthFieldProtocol(4)` and `MonitorPlugin`.
+
+import smart_socket
+import std.time
+
+pub fun Main() {
+	let proto = smart_socket.LengthFieldProtocol(4, false, 65_536)
+	let monitor = smart_socket.MonitorPlugin[List[U8]].New()
+
+	let processor = smart_socket.MessageProcessor[List[U8]]{
+		process: (s: smart_socket.Session, msg: List[U8]) => {
+			var out = List[U8].WithCapacity(msg.Len() + 4)
+			let enc = proto.encode
+			match enc(msg, var out) {
+				.Ok(_) => {
+					_ = s.Write(out.AsSlice())
+				}
+				.Err(_) => {
+					s.Close(true)
+				}
+			}
+		}
+		onStateEvent: (s: smart_socket.Session, ev: smart_socket.StateEvent) => {
+			match ev {
+				.DecodeError(e) => {
+					Println("decode error on session " + s.Id().ToString() + ": " + e.ToString())
+				}
+				_ => {}
+			}
+		}
+	}
+
+	var server = smart_socket.QuickServer[List[U8]].New(proto, processor).WithMonitor(monitor)
+	match server.Listen("127.0.0.1", 8080u16) {
+		.Ok(_) => {}
+		.Err(e) => {
+			Println("listen failed: " + e.ToString())
+			return
+		}
+	}
+	match server.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			Println("start failed: " + e.ToString())
+			return
+		}
+	}
+	Println("smart-socket echo server listening on 127.0.0.1:" + server.Port().ToString())
+	time.Sleep(time.Duration.FromSeconds(30))
+	server.Shutdown()
+}

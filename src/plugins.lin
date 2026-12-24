@@ -1,0 +1,499 @@
+//! Composable closure-struct `Plugin[T]` chain and built-in plugins:
+//! `HeartPlugin`, `MonitorPlugin`, and `RateLimiterPlugin`.
+
+import core.atomic
+import std.time
+
+/// Lifecycle and message interception hooks stored in `List[Plugin[T]]` (zero `dyn` boxing).
+pub struct Plugin[T] {
+	/// Returns `true` to accept an incoming connection from `remoteAddr`.
+	pub shouldAccept: (String) -> Bool
+	/// Returns `true` to allow `msg` to proceed to `MessageProcessor.process`.
+	pub preProcess: (Session, T) -> Bool
+	/// Observes session lifecycle events (invoked outside internal locks).
+	pub onStateEvent: (Session, StateEvent) -> Unit
+}
+
+def[T] Plugin[T] {
+	/// Returns a no-op plugin that accepts all connections and messages.
+	pub fun Noop() -> Plugin[T] {
+		Plugin[T]{
+			shouldAccept: (_addr: String) => true
+			preProcess: (_s: Session, _msg: T) => true
+			onStateEvent: (_s: Session, _ev: StateEvent) => {}
+		}
+	}
+}
+
+/// Zero-allocation snapshot of atomic `MonitorPlugin` counters.
+pub struct MonitorSnapshot {
+	pub activeSessions: I64
+	pub totalAccepted: I64
+	pub totalRejected: I64
+	pub messagesIn: I64
+	pub messagesOut: I64
+	pub bytesIn: I64
+	pub bytesOut: I64
+	pub droppedWrites: I64
+	pub decodeErrors: I64
+}
+
+def MonitorSnapshot: Eq {
+	/// Returns `true` if all nine counters match exactly.
+	@NoGC
+	pub fun Eq(self, other: MonitorSnapshot) -> Bool {
+		self.activeSessions == other.activeSessions && self.totalAccepted == other.totalAccepted && self.totalRejected == other.totalRejected && self.messagesIn == other.messagesIn && self.messagesOut == other.messagesOut && self.bytesIn == other.bytesIn && self.bytesOut == other.bytesOut && self.droppedWrites == other.droppedWrites && self.decodeErrors == other.decodeErrors
+	}
+}
+
+/// Lock-free atomic counter block backing `MonitorPlugin`.
+pub struct MonitorCounters {
+	pub activeSessions: atomic.I64
+	pub totalAccepted: atomic.I64
+	pub totalRejected: atomic.I64
+	pub messagesIn: atomic.I64
+	pub messagesOut: atomic.I64
+	pub bytesIn: atomic.I64
+	pub bytesOut: atomic.I64
+	pub droppedWrites: atomic.I64
+	pub decodeErrors: atomic.I64
+}
+
+def MonitorCounters {
+	/// Allocates a zero-initialized boxed counter block.
+	pub fun New() -> ^MonitorCounters {
+		box MonitorCounters{
+			activeSessions: atomic.I64.New(0)
+			totalAccepted: atomic.I64.New(0)
+			totalRejected: atomic.I64.New(0)
+			messagesIn: atomic.I64.New(0)
+			messagesOut: atomic.I64.New(0)
+			bytesIn: atomic.I64.New(0)
+			bytesOut: atomic.I64.New(0)
+			droppedWrites: atomic.I64.New(0)
+			decodeErrors: atomic.I64.New(0)
+		}
+	}
+
+	/// Reads all counters atomically with zero heap allocation (`0 B/op`, `0 allocs/op`).
+	@NoGC
+	pub fun Snapshot(self) -> MonitorSnapshot {
+		MonitorSnapshot{
+			activeSessions: self.activeSessions.Load()
+			totalAccepted: self.totalAccepted.Load()
+			totalRejected: self.totalRejected.Load()
+			messagesIn: self.messagesIn.Load()
+			messagesOut: self.messagesOut.Load()
+			bytesIn: self.bytesIn.Load()
+			bytesOut: self.bytesOut.Load()
+			droppedWrites: self.droppedWrites.Load()
+			decodeErrors: self.decodeErrors.Load()
+		}
+	}
+}
+
+/// Lock-free observability plugin powered by `core.atomic.I64`.
+pub struct MonitorPlugin[T] {
+	pub counters: ^MonitorCounters
+}
+
+def[T] MonitorPlugin[T] {
+	/// Creates a new `MonitorPlugin` with zeroed atomic counters.
+	pub fun New() -> MonitorPlugin[T] {
+		MonitorPlugin[T]{ counters: MonitorCounters.New() }
+	}
+
+	/// Wraps an existing shared counter block.
+	pub fun FromCounters(counters: ^MonitorCounters) -> MonitorPlugin[T] {
+		MonitorPlugin[T]{ counters: counters }
+	}
+
+	/// Returns a zero-allocation snapshot of all counters.
+	@NoGC
+	pub fun Snapshot(self) -> MonitorSnapshot {
+		MonitorSnapshot{
+			activeSessions: (*self.counters).activeSessions.Load()
+			totalAccepted: (*self.counters).totalAccepted.Load()
+			totalRejected: (*self.counters).totalRejected.Load()
+			messagesIn: (*self.counters).messagesIn.Load()
+			messagesOut: (*self.counters).messagesOut.Load()
+			bytesIn: (*self.counters).bytesIn.Load()
+			bytesOut: (*self.counters).bytesOut.Load()
+			droppedWrites: (*self.counters).droppedWrites.Load()
+			decodeErrors: (*self.counters).decodeErrors.Load()
+		}
+	}
+
+	/// Records an accepted session.
+	@NoGC
+	pub fun RecordAccepted(self) {
+		_ = (*self.counters).totalAccepted.FetchAdd(1)
+		_ = (*self.counters).activeSessions.FetchAdd(1)
+	}
+
+	/// Records a rejected connection attempt.
+	@NoGC
+	pub fun RecordRejected(self) {
+		_ = (*self.counters).totalRejected.FetchAdd(1)
+	}
+
+	/// Records a closed session.
+	@NoGC
+	pub fun RecordClosed(self) {
+		_ = (*self.counters).activeSessions.FetchSub(1)
+	}
+
+	/// Records an inbound decoded message count (byte count is tracked by the I/O loop).
+	@NoGC
+	pub fun RecordMessageIn(self) {
+		_ = (*self.counters).messagesIn.FetchAdd(1)
+	}
+
+	/// Records an outbound message count.
+	@NoGC
+	pub fun RecordMessageOut(self) {
+		_ = (*self.counters).messagesOut.FetchAdd(1)
+	}
+
+	/// Records raw inbound bytes read from the transport.
+	@NoGC
+	pub fun RecordBytesIn(self, n: I64) {
+		_ = (*self.counters).bytesIn.FetchAdd(n)
+	}
+
+	/// Records raw outbound bytes written to the transport.
+	@NoGC
+	pub fun RecordBytesOut(self, n: I64) {
+		_ = (*self.counters).bytesOut.FetchAdd(n)
+	}
+
+	/// Records a dropped write due to backpressure.
+	@NoGC
+	pub fun RecordDroppedWrite(self) {
+		_ = (*self.counters).droppedWrites.FetchAdd(1)
+	}
+
+	/// Records a decode error.
+	@NoGC
+	pub fun RecordDecodeError(self) {
+		_ = (*self.counters).decodeErrors.FetchAdd(1)
+	}
+
+	/// Converts this monitor into a `Plugin[T]` hook bundle.
+	pub fun AsPlugin(self) -> Plugin[T] {
+		let c = self.counters
+		Plugin[T]{
+			shouldAccept: (_addr: String) => true
+			preProcess: (_s: Session, _msg: T) => {
+				_ = (*c).messagesIn.FetchAdd(1)
+				true
+			}
+			onStateEvent: (_s: Session, ev: StateEvent) => {
+				match ev {
+					.DecodeError(_) => {
+						_ = (*c).decodeErrors.FetchAdd(1)
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+}
+
+/// Heartbeat plugin state tracking last inbound activity per session.
+pub struct HeartPlugin[T] {
+	heartIntervalMs: I64
+	timeoutMs: I64
+	sendHeart: (Session) -> Unit
+	isHeartResp: (T) -> Bool
+	lastSeenMs: Mutex[Map[I64, I64]]
+	lastSentMs: Mutex[Map[I64, I64]]
+}
+
+def[T] HeartPlugin[T] {
+	/// Creates a heartbeat plugin.
+	///
+	/// - `heartIntervalMs`: idle duration before calling `sendHeart`.
+	/// - `timeoutMs`: if no inbound message/response arrives within `timeoutMs`, session is closed immediately.
+	pub fun New(heartIntervalMs: I64, timeoutMs: I64, sendHeart: (Session) -> Unit) -> HeartPlugin[T] {
+		HeartPlugin[T]{
+			heartIntervalMs: heartIntervalMs
+			timeoutMs: timeoutMs
+			sendHeart: sendHeart
+			isHeartResp: (_msg: T) => false
+			lastSeenMs: Mutex[Map[I64, I64]].New(Map[I64, I64].New())
+			lastSentMs: Mutex[Map[I64, I64]].New(Map[I64, I64].New())
+		}
+	}
+
+	/// Sets an optional predicate that intercepts heartbeat responses so they do not hit business `process`.
+	pub fun WithResponseFilter(self, predicate: (T) -> Bool) -> HeartPlugin[T] {
+		HeartPlugin[T]{
+			heartIntervalMs: self.heartIntervalMs
+			timeoutMs: self.timeoutMs
+			sendHeart: self.sendHeart
+			isHeartResp: predicate
+			lastSeenMs: self.lastSeenMs
+			lastSentMs: self.lastSentMs
+		}
+	}
+
+	/// Marks `session` as alive at `nowMs`.
+	pub fun TouchAt(self, sessionId: I64, nowMs: I64) {
+		self.lastSeenMs.With((m) => { (*m).Set(sessionId, nowMs) })
+	}
+
+	/// Evaluates heartbeat timeout/send rules for `session` at `nowMs` without holding locks during callbacks.
+	pub fun CheckAt(self, session: Session, nowMs: I64) {
+		if session.IsClosed() { return }
+		let sid = session.Id()
+		let seen = self.lastSeenMs.With((m) => (*m).GetOr(sid, session.LastReadMs()))
+		if self.timeoutMs > 0 && nowMs - seen >= self.timeoutMs {
+			session.Close(true)
+			return
+		}
+		let sent = self.lastSentMs.With((m) => (*m).GetOr(sid, 0))
+		if self.heartIntervalMs > 0 && nowMs - seen >= self.heartIntervalMs && nowMs - sent >= self.heartIntervalMs {
+			self.lastSentMs.With((m) => { (*m).Set(sid, nowMs) })
+			let fnSend = self.sendHeart
+			fnSend(session)
+		}
+	}
+
+	/// Converts this heartbeat manager into a `Plugin[T]`.
+	pub fun AsPlugin(self) -> Plugin[T] {
+		let seenMu = self.lastSeenMs
+		let sentMu = self.lastSentMs
+		let intervalMs = self.heartIntervalMs
+		let timeoutMs = self.timeoutMs
+		let fnSend = self.sendHeart
+		let fnResp = self.isHeartResp
+
+		Plugin[T]{
+			shouldAccept: (_addr: String) => true
+			preProcess: (s: Session, msg: T) => {
+				let now = time.NowNanos() / 1_000_000
+				let sid = s.Id()
+				seenMu.With((m) => { (*m).Set(sid, now) })
+				!fnResp(msg)
+			}
+			onStateEvent: (s: Session, ev: StateEvent) => {
+				let sid = s.Id()
+				let now = time.NowNanos() / 1_000_000
+				match ev {
+					.NewSession => {
+						seenMu.With((m) => { (*m).Set(sid, now) })
+					}
+					.ReadIdle => {
+						let seen = seenMu.With((m) => (*m).GetOr(sid, s.LastReadMs()))
+						if timeoutMs > 0 && now - seen >= timeoutMs {
+							s.Close(true)
+							return
+						}
+						let sent = sentMu.With((m) => (*m).GetOr(sid, 0))
+						if intervalMs > 0 && now - seen >= intervalMs && now - sent >= intervalMs {
+							sentMu.With((m) => { (*m).Set(sid, now) })
+							fnSend(s)
+						}
+					}
+					.SessionClosed => {
+						seenMu.With((m) => {
+							_ = (*m).Delete(sid)
+						})
+						sentMu.With((m) => {
+							_ = (*m).Delete(sid)
+						})
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+}
+
+struct TokenBucket {
+	tokens: F64
+	lastMs: I64
+}
+
+struct RateLimiterState {
+	blacklist: Map[String, Bool]
+	whitelist: Map[String, Bool]
+	useWhitelist: Bool
+	globalRatePerSec: F64
+	globalBurst: F64
+	globalBucket: TokenBucket
+	sessionRatePerSec: F64
+	sessionBurst: F64
+	sessionBuckets: Map[I64, TokenBucket]
+	disconnectOnLimit: Bool
+}
+
+/// IP blacklist/whitelist + per-session & global token-bucket rate limiter plugin.
+pub struct RateLimiterPlugin[T] {
+	state: Mutex[RateLimiterState]
+}
+
+/// Extracts the bare IP literal from `"host:port"` or `"[ipv6]:port"`.
+pub fun ExtractRemoteIp(addr: String) -> String {
+	let n = addr.Len()
+	if n == 0 { return "" }
+	if addr.ByteAt(0) == b'[' {
+		var i: I64 = 1
+		for i < n {
+			if addr.ByteAt(i) == b']' { return String.FromBytes(addr.Bytes()[1..i]) }
+			i += 1
+		}
+		return addr
+	}
+	var lastColon: I64 = -1
+	var i: I64 = 0
+	for i < n {
+		if addr.ByteAt(i) == b':' {
+			lastColon = i
+		}
+		i += 1
+	}
+	if lastColon > 0 { return String.FromBytes(addr.Bytes()[0..lastColon]) }
+	addr
+}
+
+fun ConsumeBucket(var bucket: TokenBucket, ratePerSec: F64, burst: F64, nowMs: I64) -> Bool {
+	if ratePerSec <= 0.0 { return true }
+	let elapsedMs = if nowMs > bucket.lastMs { nowMs - bucket.lastMs } else { 0 }
+	var tokens = bucket.tokens + elapsedMs as F64 / 1000.0 * ratePerSec
+	if tokens > burst {
+		tokens = burst
+	}
+	bucket.lastMs = nowMs
+	if tokens >= 1.0 {
+		bucket.tokens = tokens - 1.0
+		return true
+	}
+	bucket.tokens = tokens
+	false
+}
+
+def[T] RateLimiterPlugin[T] {
+	/// Creates a rate limiter with optional per-session and global message/sec limits (`0` disables).
+	pub fun New(sessionRatePerSec: F64, sessionBurst: F64, globalRatePerSec: F64, globalBurst: F64, disconnectOnLimit: Bool) -> RateLimiterPlugin[T] {
+		let now = time.NowNanos() / 1_000_000
+		let sBurst = if sessionBurst > 0.0 { sessionBurst } else { sessionRatePerSec }
+		let gBurst = if globalBurst > 0.0 { globalBurst } else { globalRatePerSec }
+		let initState = RateLimiterState{
+			blacklist: Map[String, Bool].New()
+			whitelist: Map[String, Bool].New()
+			useWhitelist: false
+			globalRatePerSec: globalRatePerSec
+			globalBurst: gBurst
+			globalBucket: TokenBucket{ tokens: gBurst; lastMs: now }
+			sessionRatePerSec: sessionRatePerSec
+			sessionBurst: sBurst
+			sessionBuckets: Map[I64, TokenBucket].New()
+			disconnectOnLimit: disconnectOnLimit
+		}
+		RateLimiterPlugin[T]{ state: Mutex[RateLimiterState].New(initState) }
+	}
+
+	/// Adds an IP address to the deny blacklist.
+	pub fun AddBlacklist(self, ip: String) {
+		self.state.With((st) => { (*st).blacklist.Set(ip, true) })
+	}
+
+	/// Adds an IP address to the allow whitelist (enabling whitelist mode).
+	pub fun AddWhitelist(self, ip: String) {
+		self.state.With((st) => {
+			(*st).useWhitelist = true
+			(*st).whitelist.Set(ip, true)
+		})
+	}
+
+	/// Returns `true` if `remoteAddr` passes blacklist/whitelist checks.
+	pub fun AllowAddr(self, remoteAddr: String) -> Bool {
+		let ip = ExtractRemoteIp(remoteAddr)
+		self.state.With((st) => {
+			if (*st).blacklist.Has(ip) { return false }
+			if (*st).useWhitelist && !(*st).whitelist.Has(ip) { return false }
+			true
+		})
+	}
+
+	/// Deterministic token-bucket check at explicit monotonic `nowMs`.
+	pub fun AllowMessageAt(self, sessionId: I64, nowMs: I64) -> Bool {
+		self.state.With((st) => {
+			if (*st).globalRatePerSec > 0.0 {
+				var gb = (*st).globalBucket
+				let okGlobal = ConsumeBucket(var gb, (*st).globalRatePerSec, (*st).globalBurst, nowMs)
+				(*st).globalBucket = gb
+				if !okGlobal { return false }
+			}
+			if (*st).sessionRatePerSec > 0.0 {
+				var sb = (*st).sessionBuckets.GetOr(sessionId, TokenBucket{ tokens: (*st).sessionBurst; lastMs: nowMs })
+				let okSess = ConsumeBucket(var sb, (*st).sessionRatePerSec, (*st).sessionBurst, nowMs)
+				(*st).sessionBuckets.Set(sessionId, sb)
+				if !okSess { return false }
+			}
+			true
+		})
+	}
+
+	/// Checks whether a message for `sessionId` is allowed right now.
+	pub fun AllowMessage(self, sessionId: I64) -> Bool {
+		self.AllowMessageAt(sessionId, time.NowNanos() / 1_000_000)
+	}
+
+	/// Removes token-bucket state for a closed session.
+	pub fun RemoveSession(self, sessionId: I64) {
+		self.state.With((st) => {
+			_ = (*st).sessionBuckets.Delete(sessionId)
+		})
+	}
+
+	/// Converts this rate limiter into a `Plugin[T]`.
+	pub fun AsPlugin(self) -> Plugin[T] {
+		let stateMu = self.state
+		Plugin[T]{
+			shouldAccept: (addr: String) => {
+				let ip = ExtractRemoteIp(addr)
+				stateMu.With((st) => {
+					if (*st).blacklist.Has(ip) { return false }
+					if (*st).useWhitelist && !(*st).whitelist.Has(ip) { return false }
+					true
+				})
+			}
+			preProcess: (s: Session, _msg: T) => {
+				let now = time.NowNanos() / 1_000_000
+				let sid = s.Id()
+				let .(allowed, shouldClose) = stateMu.With((st) => {
+					var ok = true
+					if (*st).globalRatePerSec > 0.0 {
+						var gb = (*st).globalBucket
+						ok = ConsumeBucket(var gb, (*st).globalRatePerSec, (*st).globalBurst, now)
+						(*st).globalBucket = gb
+					}
+					if ok && (*st).sessionRatePerSec > 0.0 {
+						var sb = (*st).sessionBuckets.GetOr(sid, TokenBucket{ tokens: (*st).sessionBurst; lastMs: now })
+						ok = ConsumeBucket(var sb, (*st).sessionRatePerSec, (*st).sessionBurst, now)
+						(*st).sessionBuckets.Set(sid, sb)
+					}
+					.(ok, !ok && (*st).disconnectOnLimit)
+				})
+				if shouldClose {
+					s.Close(true)
+				}
+				allowed
+			}
+			onStateEvent: (s: Session, ev: StateEvent) => {
+				match ev {
+					.SessionClosed => {
+						let sid = s.Id()
+						stateMu.With((st) => {
+							_ = (*st).sessionBuckets.Delete(sid)
+						})
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+}

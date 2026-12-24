@@ -1,0 +1,8 @@
+[package]
+name = "smart-socket"
+version = "0.1.0"
+lin = ">=0.21.0"
+entry = "src"
+description = "Pure-Lin minimalist high-performance TCP/TLS long-connection engine: reusable ReadBuffer/WriteBuffer with batch coalescing, closure-struct Protocol codecs, full-duplex sessions, plugin chain, heartbeat/monitor/rate-limiter plugins, and SessionHub broadcasting."
+description_zh = "纯 Lin 极简高性能 TCP/TLS 长连接引擎：可复用 ReadBuffer/WriteBuffer 与自动聚合批量写、闭包结构体 Protocol 编解码器、全双工会话、可插拔插件链、心跳/监控/限流插件与 SessionHub 分组广播。"
+license = "Apache-2.0"

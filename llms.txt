@@ -1,0 +1,166 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Reusable bounded `ReadBuffer` and auto-coalescing `WriteBuffer`.
+- `pub struct ReadBuffer { /* private fields */ }` — Reusable compacting read buffer enforcing a hard `maxBytes` memory budget.
+- `pub fun ReadBuffer.New(initialCap: I64, maxBytes: I64) -> ReadBuffer` — Creates a `ReadBuffer` with initial capacity and hard maximum size.
+- `pub fun ReadBuffer.WithMaxBytes(maxBytes: I64) -> ReadBuffer` — Creates a `ReadBuffer` bounded by `maxBytes`.
+- `pub fun ReadBuffer.ReadableLen(self) -> I64` — Returns the number of unread bytes currently buffered.
+- `pub fun ReadBuffer.ReadPos(self) -> I64` — Returns the current read cursor offset inside the backing storage.
+- `pub fun ReadBuffer.Capacity(self) -> I64` — Returns the backing storage capacity in bytes.
+- `pub fun ReadBuffer.MaxBytes(self) -> I64` — Returns the configured hard maximum buffer size in bytes.
+- `pub fun ReadBuffer.ReadableSlice(self) -> Slice[U8]` — Returns a read-only zero-copy slice of the unread bytes.
+- `pub fun ReadBuffer.Consume(var self, n: I64)` — Advances the read cursor by `n` bytes, resetting immediately when drained.
+- `pub fun ReadBuffer.Compact(var self)` — Shifts unread bytes back to offset `0` using a reusable swap buffer.
+- `pub fun ReadBuffer.Clear(var self)` — Clears all buffered bytes and resets the read cursor to `0`.
+- `pub fun ReadBuffer.Append(var self, data: Slice[U8]) -> Result[Unit,SocketError]` — Appends `data` to the buffer after compacting if needed, enforcing `maxBytes`.
+- `pub fun ReadBuffer.ReadFromTcp(var self, var stream: net.TcpStream, maxChunk: I64) -> Result[I64,SocketError]` — Prepares free tail space (compacting if needed) and reads directly from `stream`.
+- `pub fun ReadBuffer.ReadFromTls(var self, var stream: tls.TlsStream, maxChunk: I64) -> Result[I64,SocketError]` — Prepares free tail space (compacting if needed) and reads directly from a TLS stream.
+- `pub fun ReadBuffer.PeekByte(self, i: I64) -> Option[U8]` — Returns the byte at relative offset `i` from `readPos`, or `.None` if out of bounds.
+- `pub fun ReadBuffer.ReadU16Be(self) -> Option[U16]` — Reads a big-endian `U16` at the start of the unread region without consuming bytes.
+- `pub fun ReadBuffer.ReadU32Be(self) -> Option[U32]` — Reads a big-endian `U32` at the start of the unread region without consuming bytes.
+- `pub fun ReadBuffer.FindByte(self, b: U8) -> Option[I64]` — Finds the first relative offset of byte `b` in the unread region.
+- `pub fun ReadBuffer.FindBytes(self, delim: Slice[U8]) -> Option[I64]` — Finds the first relative offset of `delim` in the unread region.
+- `pub struct WriteItem { pub data: List[U8] pub flush: Bool }` — Queued outbound frame item inside `WriteBuffer`.
+- `pub struct WriteBuffer { /* private fields */ }` — Bounded outbound write queue supporting automatic batch coalescing and backpressure.
+- `pub fun WriteBuffer.New(queueCap: I64, batchMaxBytes: I64, policy: BackpressurePolicy) -> WriteBuffer` — Creates a handle-backed `WriteBuffer` with bounded queue capacity and batch ceiling.
+- `pub fun WriteBuffer.CloseQueue(self)` — Closes the underlying queue at most once so queued items can drain (or abort).
+- `pub fun WriteBuffer.CloseImmediate(self)` — Requests immediate termination without draining pending items.
+- `pub fun WriteBuffer.IsClosed(self) -> Bool` — Returns `true` if the write queue has been closed.
+- `pub fun WriteBuffer.IsImmediateClosed(self) -> Bool` — Returns `true` if immediate termination was requested.
+- `pub fun WriteBuffer.QueueLen(self) -> I64` — Returns the number of queued items waiting to be drained.
+- `pub fun WriteBuffer.DroppedWrites(self) -> I64` — Returns total messages dropped due to `DropNewest` or `CloseSession` backpressure.
+- `pub fun WriteBuffer.WriteSyscalls(self) -> I64` — Returns total underlying socket `Write` calls issued.
+- `pub fun WriteBuffer.BytesOut(self) -> I64` — Returns total payload bytes flushed to the underlying transport.
+- `pub fun WriteBuffer.RecordSyscall(self, bytes: I64)` — Records a completed underlying write syscall and byte count.
+- `pub fun WriteBuffer.Enqueue(self, data: Slice[U8], flush: Bool) -> Result[Unit,SocketError]` — Enqueues `data` according to the configured `BackpressurePolicy`.
+- `pub fun WriteBuffer.WaitAndDrainBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> I64` — Blocks until at least one item is available (or queue closes), then coalesces
+- `pub fun WriteBuffer.TryDrainBatch(self, var batchBuf: List[U8], var carry: Option[WriteItem]) -> I64` — Non-blocking drain used by the single-owner TLS loop.
+- `pub struct QuickClient[T] { /* private fields */ }` — High-level chainable TCP/TLS long-connection client.
+- `pub fun QuickClient.New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickClient[T]` — Creates a new `QuickClient` using `protocol` and `processor`.
+- `pub fun QuickClient.WithOptions(self, opts: ServerOptions) -> QuickClient[T]` — Replaces client session buffer and backpressure options.
+- `pub fun QuickClient.WithTls(self, cfg: tls.TlsConfig) -> QuickClient[T]` — Enables TLS 1.3 client handshake using `cfg`.
+- `pub fun QuickClient.AddPlugin(self, plugin: Plugin[T]) -> QuickClient[T]` — Appends a plugin to the client's plugin chain.
+- `pub fun QuickClient.Connect(var self, addr: String) -> Result[Session,SocketError]` — Connects to `addr` (e.g. `"127.0.0.1:8080"` or `"[::1]:443"`), starts session I/O, and returns the `Session`.
+- `pub fun QuickClient.Close(var self)` — Closes the active session immediately and waits for background I/O shutdown.
+- `pub fun QuickClient.CloseGraceful(var self)` — Gracefully drains pending outbound writes before closing and waiting for shutdown.
+- `pub enum SocketErrorKind { InvalidConfig InvalidInput LimitExceeded Protocol Backpressure Timeout Closed Tls Io }` — Classification of a `smart-socket` error.
+- `pub fun SocketErrorKind.Eq(self, other: SocketErrorKind) -> Bool` — Returns `true` if both error kinds match.
+- `pub fun SocketErrorKind.ToString(self) -> String` — Returns the canonical lowercase label for this error kind.
+- `pub struct SocketError { pub kind: SocketErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and human-readable `message`.
+- `pub fun SocketError.New(kind: SocketErrorKind, message: String) -> SocketError` — Creates a new `SocketError` with the specified `kind` and `message`.
+- `pub fun SocketError.ToString(self) -> String` — Formats this error as `<kind>: <message>`.
+- `pub enum BackpressurePolicy { Block DropNewest CloseSession }` — Policy applied when a session's bounded `WriteBuffer` queue is full.
+- `pub fun BackpressurePolicy.Eq(self, other: BackpressurePolicy) -> Bool` — Returns `true` if both policies match.
+- `pub struct ServerOptions { pub readBufferBytes: I64 pub maxReadBufferBytes: I64 pub writeQueueCap: I64 pub writeBatchMaxBytes: I64 pub maxSessions: I64 pub readIdleMs: I64 pub writeIdleMs: I64 pub idleScanMs: I64 pub backpressure: BackpressurePolicy pub noDelay: Bool pub tlsServer: Option[tls.TlsServerConfig] }` — Configuration options for `QuickServer` and `QuickClient` sessions.
+- `pub fun ServerOptions.Validate(self) -> Result[Unit,SocketError]` — Validates all resource budgets and buffer bounds before allocating or listening.
+- `pub fun ServerOptions.EffectiveIdleScanMs(self) -> I64` — Computes the effective idle-scanner interval in milliseconds.
+- `pub struct SessionHub { /* private fields */ }` — Manages named session groups for encode-once, fan-out-many broadcasting.
+- `pub fun SessionHub.New() -> SessionHub` — Creates an empty `SessionHub`.
+- `pub fun SessionHub.Join(self, group: String, session: Session)` — Adds `session` to `group` (idempotent).
+- `pub fun SessionHub.Leave(self, group: String, session: Session)` — Removes `session` from `group`.
+- `pub fun SessionHub.RemoveSession(self, id: I64)` — Removes session `id` from every group it joined (safe to call on `SessionClosed`).
+- `pub fun SessionHub.Broadcast(self, group: String, rawFrame: Slice[U8]) -> I64` — Fans out a pre-encoded `rawFrame` to every live session in `group`.
+- `pub fun SessionHub.GroupLen(self, group: String) -> I64` — Returns the number of sessions currently in `group`.
+- `pub fun SessionHub.TotalGroups(self) -> I64` — Returns the number of non-empty groups managed by this hub.
+- `pub struct Plugin[T] { pub shouldAccept: Func(String)->Bool pub preProcess: Func(Session,T)->Bool pub onStateEvent: Func(Session,StateEvent)->Unit }` — Lifecycle and message interception hooks stored in `List[Plugin[T]]` (zero `dyn` boxing).
+- `pub fun Plugin.Noop() -> Plugin[T]` — Returns a no-op plugin that accepts all connections and messages.
+- `pub struct MonitorSnapshot { pub activeSessions: I64 pub totalAccepted: I64 pub totalRejected: I64 pub messagesIn: I64 pub messagesOut: I64 pub bytesIn: I64 pub bytesOut: I64 pub droppedWrites: I64 pub decodeErrors: I64 }` — Zero-allocation snapshot of atomic `MonitorPlugin` counters.
+- `pub fun MonitorSnapshot.Eq(self, other: MonitorSnapshot) -> Bool` — Returns `true` if all nine counters match exactly.
+- `pub struct MonitorCounters { pub activeSessions: atomic.I64 pub totalAccepted: atomic.I64 pub totalRejected: atomic.I64 pub messagesIn: atomic.I64 pub messagesOut: atomic.I64 pub bytesIn: atomic.I64 pub bytesOut: atomic.I64 pub droppedWrites: atomic.I64 pub decodeErrors: atomic.I64 }` — Lock-free atomic counter block backing `MonitorPlugin`.
+- `pub fun MonitorCounters.New() -> ^MonitorCounters` — Allocates a zero-initialized boxed counter block.
+- `pub fun MonitorCounters.Snapshot(self) -> MonitorSnapshot` — Reads all counters atomically with zero heap allocation (`0 B/op`, `0 allocs/op`).
+- `pub struct MonitorPlugin[T] { pub counters: ^MonitorCounters }` — Lock-free observability plugin powered by `core.atomic.I64`.
+- `pub fun MonitorPlugin.New() -> MonitorPlugin[T]` — Creates a new `MonitorPlugin` with zeroed atomic counters.
+- `pub fun MonitorPlugin.FromCounters(counters: ^MonitorCounters) -> MonitorPlugin[T]` — Wraps an existing shared counter block.
+- `pub fun MonitorPlugin.Snapshot(self) -> MonitorSnapshot` — Returns a zero-allocation snapshot of all counters.
+- `pub fun MonitorPlugin.RecordAccepted(self)` — Records an accepted session.
+- `pub fun MonitorPlugin.RecordRejected(self)` — Records a rejected connection attempt.
+- `pub fun MonitorPlugin.RecordClosed(self)` — Records a closed session.
+- `pub fun MonitorPlugin.RecordMessageIn(self)` — Records an inbound decoded message count (byte count is tracked by the I/O loop).
+- `pub fun MonitorPlugin.RecordMessageOut(self)` — Records an outbound message count.
+- `pub fun MonitorPlugin.RecordBytesIn(self, n: I64)` — Records raw inbound bytes read from the transport.
+- `pub fun MonitorPlugin.RecordBytesOut(self, n: I64)` — Records raw outbound bytes written to the transport.
+- `pub fun MonitorPlugin.RecordDroppedWrite(self)` — Records a dropped write due to backpressure.
+- `pub fun MonitorPlugin.RecordDecodeError(self)` — Records a decode error.
+- `pub fun MonitorPlugin.AsPlugin(self) -> Plugin[T]` — Converts this monitor into a `Plugin[T]` hook bundle.
+- `pub struct HeartPlugin[T] { /* private fields */ }` — Heartbeat plugin state tracking last inbound activity per session.
+- `pub fun HeartPlugin.New(heartIntervalMs: I64, timeoutMs: I64, sendHeart: Func(Session)->Unit) -> HeartPlugin[T]` — Creates a heartbeat plugin.
+- `pub fun HeartPlugin.WithResponseFilter(self, predicate: Func(T)->Bool) -> HeartPlugin[T]` — Sets an optional predicate that intercepts heartbeat responses so they do not hit business `process`.
+- `pub fun HeartPlugin.TouchAt(self, sessionId: I64, nowMs: I64)` — Marks `session` as alive at `nowMs`.
+- `pub fun HeartPlugin.CheckAt(self, session: Session, nowMs: I64)` — Evaluates heartbeat timeout/send rules for `session` at `nowMs` without holding locks during callbacks.
+- `pub fun HeartPlugin.AsPlugin(self) -> Plugin[T]` — Converts this heartbeat manager into a `Plugin[T]`.
+- `pub struct RateLimiterPlugin[T] { /* private fields */ }` — IP blacklist/whitelist + per-session & global token-bucket rate limiter plugin.
+- `pub fun ExtractRemoteIp(addr: String) -> String` — Extracts the bare IP literal from `"host:port"` or `"[ipv6]:port"`.
+- `pub fun RateLimiterPlugin.New(sessionRatePerSec: F64, sessionBurst: F64, globalRatePerSec: F64, globalBurst: F64, disconnectOnLimit: Bool) -> RateLimiterPlugin[T]` — Creates a rate limiter with optional per-session and global message/sec limits (`0` disables).
+- `pub fun RateLimiterPlugin.AddBlacklist(self, ip: String)` — Adds an IP address to the deny blacklist.
+- `pub fun RateLimiterPlugin.AddWhitelist(self, ip: String)` — Adds an IP address to the allow whitelist (enabling whitelist mode).
+- `pub fun RateLimiterPlugin.AllowAddr(self, remoteAddr: String) -> Bool` — Returns `true` if `remoteAddr` passes blacklist/whitelist checks.
+- `pub fun RateLimiterPlugin.AllowMessageAt(self, sessionId: I64, nowMs: I64) -> Bool` — Deterministic token-bucket check at explicit monotonic `nowMs`.
+- `pub fun RateLimiterPlugin.AllowMessage(self, sessionId: I64) -> Bool` — Checks whether a message for `sessionId` is allowed right now.
+- `pub fun RateLimiterPlugin.RemoveSession(self, sessionId: I64)` — Removes token-bucket state for a closed session.
+- `pub fun RateLimiterPlugin.AsPlugin(self) -> Plugin[T]` — Converts this rate limiter into a `Plugin[T]`.
+- `pub struct Protocol[T] { pub decode: Func(var ReadBuffer)->Result[Option[T],SocketError] pub encode: Func(T,var List[U8])->Result[Unit,SocketError] }` — Framing protocol codec converting between raw `ReadBuffer` bytes and typed messages `T`.
+- `pub fun IsValidUtf8Bytes(data: Slice[U8]) -> Bool` — Validates RFC 3629 UTF-8 directly on a byte slice without allocating a `String`.
+- `pub fun LengthFieldProtocol(headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64) -> Protocol[List[U8]]` — Big-endian length-prefixed binary frame protocol (`headerBytes = 2` or `4`).
+- `pub fun DelimiterProtocol(delim: Slice[U8], maxFrameBytes: I64) -> Protocol[List[U8]]` — Custom delimiter-separated binary frame protocol (e.g. `\r\n`, `\0`, `0x7E`).
+- `pub fun FixedLengthProtocol(frameLen: I64) -> Protocol[List[U8]]` — Fixed-length binary frame protocol (`frameLen > 0`).
+- `pub fun LineProtocol(maxLineBytes: I64) -> Protocol[String]` — UTF-8 line protocol stripping trailing `\n` or `\r\n`, with strict UTF-8 and length checks.
+- `pub struct QuickServer[T] { /* private fields */ }` — High-level chainable TCP/TLS long-connection server.
+- `pub fun QuickServer.New(protocol: Protocol[T], processor: MessageProcessor[T]) -> QuickServer[T]` — Creates a new `QuickServer` with the given `Protocol[T]` and `MessageProcessor[T]`.
+- `pub fun QuickServer.WithOptions(self, opts: ServerOptions) -> QuickServer[T]` — Replaces server configuration options.
+- `pub fun QuickServer.AddPlugin(self, plugin: Plugin[T]) -> QuickServer[T]` — Appends a plugin to the server's plugin chain.
+- `pub fun QuickServer.WithTls(self, cfg: tls.TlsServerConfig) -> QuickServer[T]` — Enables TLS 1.3 using the provided server certificate and private key config.
+- `pub fun QuickServer.WithHub(self, hub: SessionHub) -> QuickServer[T]` — Attaches a `SessionHub` so closed sessions are automatically removed from all groups.
+- `pub fun QuickServer.WithMonitor(self, monitor: MonitorPlugin[T]) -> QuickServer[T]` — Attaches an external `MonitorPlugin` counter block so all 9 server counters update atomically.
+- `pub fun QuickServer.Monitor(self) -> MonitorSnapshot` — Returns a zero-allocation snapshot of server-wide atomic counters.
+- `pub fun QuickServer.Counters(self) -> ^MonitorCounters` — Returns the server's shared atomic counter block (for wiring a `MonitorPlugin`).
+- `pub fun QuickServer.Port(self) -> U16` — Returns the bound listening port (`0` before `Listen`).
+- `pub fun QuickServer.ActiveSessions(self) -> I64` — Returns the number of currently active sessions.
+- `pub fun QuickServer.Listen(var self, host: String, port: U16) -> Result[Unit,SocketError]` — Binds and listens on `host:port` (pass `port = 0` for an ephemeral port).
+- `pub fun QuickServer.Start(var self) -> Result[Unit,SocketError]` — Starts the background accept loop (and single idle scanner if configured).
+- `pub fun QuickServer.Shutdown(var self)` — Gracefully stops accepting new connections, closes active sessions, and waits for cleanup.
+- `pub enum StateEvent { NewSession ReadIdle WriteIdle DecodeError(SocketError) ProcessError(SocketError) InputShutdown SessionClosed }` — Session lifecycle and error events delivered to `MessageProcessor` and `Plugin` chains.
+- `pub struct MessageProcessor[T] { pub process: Func(Session,T)->Unit pub onStateEvent: Func(Session,StateEvent)->Unit }` — Application message handler and lifecycle callback bundle (struct-of-closures).
+- `pub fun MessageProcessor.FromHandler(handler: Func(Session,T)->Unit) -> MessageProcessor[T]` — Creates a `MessageProcessor` with a no-op state event callback.
+- `pub fun NowMs() -> I64` — Monotonic clock helper returning milliseconds.
+- `pub struct Session { /* private fields */ }` — Coroutine-safe handle to an active TCP or TLS session.
+- `pub fun Session.New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: Option[net.TcpStream], counters: Option[^MonitorCounters]) -> Session` — Creates a new boxed session state handle.
+- `pub fun Session.Id(self) -> I64` — Returns the unique numeric identifier of this session.
+- `pub fun Session.RemoteAddr(self) -> String` — Returns the remote peer address string (e.g. `"127.0.0.1:54321"`).
+- `pub fun Session.IsTls(self) -> Bool` — Returns `true` if this session runs over TLS 1.3.
+- `pub fun Session.IsClosed(self) -> Bool` — Returns `true` once the session has closed or begun closing.
+- `pub fun Session.LastReadMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last inbound read.
+- `pub fun Session.LastWriteMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last outbound write.
+- `pub fun Session.IsReadPaused(self) -> Bool` — Returns `true` if inbound reading is currently paused.
+- `pub fun Session.Write(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
+- `pub fun Session.WriteFlush(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Enqueues raw frame bytes and marks the batch for immediate flushing.
+- `pub fun Session.PauseRead(self)` — Pauses decoding and delivery of inbound messages for flow control.
+- `pub fun Session.ResumeRead(self)` — Resumes decoding and delivery of inbound messages.
+- `pub fun Session.SetAttachment(self, key: String, val: String)` — Stores a string attachment associated with `key` on this session.
+- `pub fun Session.Attachment(self, key: String) -> Option[String]` — Looks up a previously stored session attachment.
+- `pub fun Session.Close(self, immediate: Bool)` — Closes the session.
+- `pub fun Session.DroppedWrites(self) -> I64` — Returns total messages dropped by backpressure on this session.
+- `pub fun Session.WriteSyscalls(self) -> I64` — Returns total underlying socket `Write` calls made by this session.
+- `pub fun Session.BytesOut(self) -> I64` — Returns total bytes flushed to the transport by this session.
+- `pub fun Session.QueueLen(self) -> I64` — Returns the current number of pending items in the write queue.
+- `pub fun Session.MarkRead(self, nBytes: I64)` — Records inbound activity timestamp and optional byte counter.
+- `pub fun Session.CheckIdle(self, nowMs: I64, readIdleMs: I64, writeIdleMs: I64) -> AnonPos(Bool,Bool)` — Checks idle thresholds once and returns `(fireReadIdle, fireWriteIdle)` (edge-triggered per idle period).
+- `pub fun DispatchStateEvent[T](session: Session, ev: StateEvent, plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Dispatches `ev` to all plugins followed by `processor.onStateEvent` (never holding locks).
+- `pub fun RunPlainSession[T](session: Session, tcp: net.TcpStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a full-duplex plain TCP session with dedicated reader and writer coroutines.
+- `pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
+- `pub const VERSION: String` — Package version matching `lin.toml`.
+
