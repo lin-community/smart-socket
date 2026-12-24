@@ -1,8 +1,20 @@
-//! Group-based session registry and lock-free fan-out broadcaster.
+//! Group-based session registry and COW snapshot fan-out broadcaster.
 
 struct HubState {
 	groups: Map[String, Map[I64, Session]]
+	/// Immutable copy-on-write snapshot per group (never mutated after insertion).
+	snapshots: Map[String, List[Session]]
+	/// Lazily cached deduplicated snapshot across all groups (invalidated on mutate).
+	allSnapshot: ?List[Session]
 	memberGroups: Map[I64, List[String]]
+}
+
+fun BuildSnapshot(members: Map[I64, Session]) -> List[Session] {
+	let out = List[Session].WithCapacity(members.Len())
+	for _, s in members {
+		out.Push(s)
+	}
+	out
 }
 
 /// Manages named session groups for encode-once, fan-out-many broadcasting.
@@ -15,12 +27,14 @@ def SessionHub {
 	pub fun New() -> SessionHub {
 		let init = HubState{
 			groups: Map[String, Map[I64, Session]].New()
+			snapshots: Map[String, List[Session]].New()
+			allSnapshot: .None
 			memberGroups: Map[I64, List[String]].New()
 		}
 		SessionHub{ state: Mutex[HubState].New(init) }
 	}
 
-	/// Adds `session` to `group` (idempotent).
+	/// Adds `session` to `group` (idempotent) and publishes a fresh COW snapshot.
 	pub fun Join(self, group: String, session: Session) {
 		let sid = session.Id()
 		self.state.With((st) => {
@@ -32,25 +46,35 @@ def SessionHub {
 				let gs = (*st).memberGroups.GetOr(sid, List[String].New())
 				gs.Push(group)
 				(*st).memberGroups.Set(sid, gs)
+				(*st).snapshots.Set(group, BuildSnapshot(members))
+				(*st).allSnapshot = .None
 			}
 		})
 	}
 
-	/// Removes `session` from `group`.
+	/// Removes `session` from `group` and refreshes its COW snapshot.
 	pub fun Leave(self, group: String, session: Session) {
 		let sid = session.Id()
 		self.state.With((st) => {
+			var changed = false
 			match (*st).groups.Get(group) {
 				.Some(members) => {
 					var m = members
-					_ = m.Delete(sid)
-					if m.Len() == 0 {
-						_ = (*st).groups.Delete(group)
-					} else {
-						(*st).groups.Set(group, m)
+					if m.Delete(sid) {
+						changed = true
+						if m.Len() == 0 {
+							_ = (*st).groups.Delete(group)
+							_ = (*st).snapshots.Delete(group)
+						} else {
+							(*st).groups.Set(group, m)
+							(*st).snapshots.Set(group, BuildSnapshot(m))
+						}
 					}
 				}
 				.None => {}
+			}
+			if changed {
+				(*st).allSnapshot = .None
 			}
 			match (*st).memberGroups.Get(sid) {
 				.Some(gs) => {
@@ -80,22 +104,30 @@ def SessionHub {
 			_ = (*st).memberGroups.Delete(id)
 			match gsOpt {
 				.Some(gs) => {
+					var changed = false
 					var i: I64 = 0
 					for i < gs.Len() {
 						let g = gs[i]
 						match (*st).groups.Get(g) {
 							.Some(members) => {
 								var m = members
-								_ = m.Delete(id)
-								if m.Len() == 0 {
-									_ = (*st).groups.Delete(g)
-								} else {
-									(*st).groups.Set(g, m)
+								if m.Delete(id) {
+									changed = true
+									if m.Len() == 0 {
+										_ = (*st).groups.Delete(g)
+										_ = (*st).snapshots.Delete(g)
+									} else {
+										(*st).groups.Set(g, m)
+										(*st).snapshots.Set(g, BuildSnapshot(m))
+									}
 								}
 							}
 							.None => {}
 						}
 						i += 1
+					}
+					if changed {
+						(*st).allSnapshot = .None
 					}
 				}
 				.None => {}
@@ -103,24 +135,43 @@ def SessionHub {
 		})
 	}
 
+	/// Returns the immutable COW snapshot for `group` in O(1) with zero allocation.
+	fun GroupSnapshot(self, group: String) -> ?List[Session] {
+		self.state.With((st) => (*st).snapshots.Get(group))
+	}
+
+	/// Returns the deduplicated immutable snapshot across all groups (cached across broadcasts).
+	fun AllSnapshot(self) -> List[Session] {
+		self.state.With((st) => {
+			match (*st).allSnapshot {
+				.Some(cached) => cached
+				.None => {
+					let seen = Map[I64, Bool].New()
+					let out = List[Session].New()
+					for _, members in (*st).groups {
+						for sid, s in members {
+							if !seen.Has(sid) {
+								seen.Set(sid, true)
+								out.Push(s)
+							}
+						}
+					}
+					(*st).allSnapshot = .Some(out)
+					out
+				}
+			}
+		})
+	}
+
 	/// Fans out a pre-encoded `rawFrame` to every live session in `group`.
 	///
-	/// Snapshots targets under the lock and releases the lock BEFORE writing,
+	/// Acquires only an O(1) COW snapshot reference under the lock and writes lock-free,
 	/// so slow consumers never block other groups or membership updates.
-	/// Returns the number of sessions that accepted the frame into their queue.
 	pub fun Broadcast(self, group: String, rawFrame: Slice[U8]) -> I64 {
-		let targets = self.state.With((st) => {
-			let out = List[Session].New()
-			match (*st).groups.Get(group) {
-				.Some(members) => {
-					for _, s in members {
-						out.Push(s)
-					}
-				}
-				.None => {}
-			}
-			out
-		})
+		let targets = match self.GroupSnapshot(group) {
+			.Some(list) => list
+			.None => return 0
+		}
 		var sent: I64 = 0
 		var i: I64 = 0
 		for i < targets.Len() {
@@ -138,20 +189,13 @@ def SessionHub {
 		sent
 	}
 
-	/// Broadcasts an immutable `SharedBytes` payload to every live session in `group` with zero payload copying.
+	/// Broadcasts an immutable `SharedBytes` payload to every live session in `group`
+	/// with zero payload copying and zero snapshot allocation.
 	pub fun BroadcastShared(self, group: String, shared: SharedBytes) -> I64 {
-		let targets = self.state.With((st) => {
-			let out = List[Session].New()
-			match (*st).groups.Get(group) {
-				.Some(members) => {
-					for _, s in members {
-						out.Push(s)
-					}
-				}
-				.None => {}
-			}
-			out
-		})
+		let targets = match self.GroupSnapshot(group) {
+			.Some(list) => list
+			.None => return 0
+		}
 		var sent: I64 = 0
 		var i: I64 = 0
 		for i < targets.Len() {
@@ -171,19 +215,7 @@ def SessionHub {
 
 	/// Broadcasts an immutable `SharedBytes` payload to every unique live session across all groups.
 	pub fun BroadcastAllShared(self, shared: SharedBytes) -> I64 {
-		let targets = self.state.With((st) => {
-			let seen = Map[I64, Bool].New()
-			let out = List[Session].New()
-			for _, members in (*st).groups {
-				for sid, s in members {
-					if !seen.Has(sid) {
-						seen.Set(sid, true)
-						out.Push(s)
-					}
-				}
-			}
-			out
-		})
+		let targets = self.AllSnapshot()
 		var sent: I64 = 0
 		var i: I64 = 0
 		for i < targets.Len() {

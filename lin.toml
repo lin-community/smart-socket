@@ -1,6 +1,6 @@
 [package]
 name = "smart-socket"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin minimalist high-performance TCP/TLS/UDP long-connection engine: immutable SharedBytes zero-copy broadcasting, SIMD ReadBuffer scanning, zero-alloc PeekLengthField decoding, sharded ordered UDP virtual sessions, type-safe SwitchableProtocol hot upgrades, and pluggable CustomTransport."

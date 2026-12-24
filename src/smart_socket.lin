@@ -7,4 +7,4 @@
 //! pluggable `CustomTransport`, sharded ordered `UdpServer`, and `SessionHub`.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.2.0"
+pub const VERSION: String = "0.2.1"
