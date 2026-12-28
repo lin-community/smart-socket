@@ -93,14 +93,46 @@ pub fun LengthFieldProtocol(headerBytes: I64, includeHeaderLen: Bool, maxFrameBy
 
 	Protocol[List[U8]]{
 		decode: (var buf) => {
-			let .(bodyOffset, totalLen) = match try buf.PeekLengthField(headerBytes, includeHeaderLen, maxFrameBytes) {
-				.Some(pair) => pair
-				.None => return .Ok(.None)
+			if !validHeader {
+				return .Err(SocketError.New(.InvalidConfig, "headerBytes must be 2 or 4"))
 			}
-			let bodyLen = totalLen - bodyOffset
+			if maxLen <= 0 {
+				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
+			}
+			let total = buf.buf.Len()
+			let pos = buf.readPos
+			let rem = total - pos
+			if rem < headerBytes {
+				return .Ok(.None)
+			}
+			let slice = buf.buf.AsSlice()
+			let rawLen: I64 = if headerBytes == 2 {
+				((slice[pos] as I64) << 8) | (slice[pos + 1] as I64)
+			} else {
+				((slice[pos] as I64) << 24) | ((slice[pos + 1] as I64) << 16) |
+					((slice[pos + 2] as I64) << 8) | (slice[pos + 3] as I64)
+			}
+			let bodyLen = if includeHeaderLen {
+				if rawLen < headerBytes {
+					return .Err(SocketError.New(.Protocol, "length field smaller than headerBytes"))
+				}
+				rawLen - headerBytes
+			} else {
+				rawLen
+			}
+			if bodyLen > maxLen {
+				return .Err(SocketError.New(
+					.LimitExceeded,
+					"frame length " + bodyLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString(),
+				))
+			}
+			let totalLen = headerBytes + bodyLen
+			if rem < totalLen {
+				return .Ok(.None)
+			}
 			let out = List[U8].WithCapacity(bodyLen)
 			if bodyLen > 0 {
-				out.AppendSlice(buf.PeekSlice(bodyOffset, totalLen))
+				out.AppendSlice(slice[pos + headerBytes..pos + totalLen])
 			}
 			buf.Consume(totalLen)
 			.Ok(.Some(out))
@@ -301,19 +333,54 @@ pub fun DecodeLengthFramesZeroCopy(
 	maxFrameBytes: I64,
 	onFrame: (Slice[U8]) -> Unit ! SocketError,
 ) -> I64 ! SocketError {
+	if headerBytes != 2 && headerBytes != 4 {
+		return .Err(SocketError.New(.InvalidConfig, "headerBytes must be 2 or 4"))
+	}
+	if maxFrameBytes <= 0 {
+		return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
+	}
+	let maxLen = if headerBytes == 2 && maxFrameBytes > 65_535 {
+		65_535
+	} else {
+		maxFrameBytes
+	}
 	var count: I64 = 0
 	for true {
-		let pairOpt = try (*rb).PeekLengthField(headerBytes, includeHeaderLen, maxFrameBytes)
-		match pairOpt {
-			.None => break
-			.Some(pair) => {
-				let .(bodyOffset, totalLen) = pair
-				let frame = (*rb).PeekSlice(bodyOffset, totalLen)
-				try onFrame(frame)
-				(*rb).Consume(totalLen)
-				count += 1
-			}
+		let total = (*rb).buf.Len()
+		let pos = (*rb).readPos
+		let rem = total - pos
+		if rem < headerBytes {
+			break
 		}
+		let slice = (*rb).buf.AsSlice()
+		let rawLen: I64 = if headerBytes == 2 {
+			((slice[pos] as I64) << 8) | (slice[pos + 1] as I64)
+		} else {
+			((slice[pos] as I64) << 24) | ((slice[pos + 1] as I64) << 16) |
+				((slice[pos + 2] as I64) << 8) | (slice[pos + 3] as I64)
+		}
+		let bodyLen = if includeHeaderLen {
+			if rawLen < headerBytes {
+				return .Err(SocketError.New(.Protocol, "length field smaller than headerBytes"))
+			}
+			rawLen - headerBytes
+		} else {
+			rawLen
+		}
+		if bodyLen > maxLen {
+			return .Err(SocketError.New(
+				.LimitExceeded,
+				"frame length " + bodyLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString(),
+			))
+		}
+		let totalLen = headerBytes + bodyLen
+		if rem < totalLen {
+			break
+		}
+		let frame = slice[pos + headerBytes..pos + totalLen]
+		try onFrame(frame)
+		(*rb).Consume(totalLen)
+		count += 1
 	}
 	.Ok(count)
 }

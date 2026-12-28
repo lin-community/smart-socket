@@ -1,6 +1,7 @@
 //! Reusable bounded `ReadBuffer` with SIMD byte scanning and zero-copy length-field probing.
 
 import core.bits
+import core.mem
 import core.simd
 import std.net
 import std.tls
@@ -99,7 +100,7 @@ def ReadBuffer {
 		}
 	}
 
-	/// Shifts unread bytes back to offset `0` using a reusable swap buffer.
+	/// Shifts unread bytes back to offset `0` in-place via `core.mem.Move` (zero auxiliary allocation).
 	pub fun Compact(var self) {
 		let total = self.buf.Len()
 		if self.readPos <= 0 {
@@ -110,12 +111,17 @@ def ReadBuffer {
 			self.readPos = 0
 			return
 		}
-		self.scratch.Clear()
-		self.scratch.AppendSlice(self.buf.AsSlice()[self.readPos..total])
-		let oldBuf = self.buf
-		self.buf = self.scratch
-		self.scratch = oldBuf
-		self.scratch.Clear()
+		let rem = total - self.readPos
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `0 < self.readPos < total == buf.Len()`, `rem == total - self.readPos`;
+			// `mem.Move` handles overlapping ranges `[readPos..total) -> [0..rem)` safely.
+			unsafe {
+				let base = buf.AsPtr() as *U8
+				mem.Move(base, base + self.readPos, rem)
+				buf.SetLen(rem)
+			}
+		}
 		self.readPos = 0
 	}
 
@@ -298,15 +304,13 @@ def ReadBuffer {
 		var pos = absStart
 		if rem >= 16 {
 			let slice = self.buf.AsSlice()
-			let vecEnd = absEnd - 16
 			let found = fixed (slice) {
-				// SAFETY: `slice` is pinned by `fixed (slice)` for the duration of the loop, and `pos + 16 <= absEnd <= slice.Len()`.
+				// SAFETY: `slice` is pinned by `fixed`; subtraction-form guard `absEnd - pos >= 16`
+				// guarantees every 16-byte SIMD load lies strictly within `[absStart, absEnd) <= slice.Len()`.
 				let base = unsafe slice.AsPtr()
 				var hit: I64 = -1
-				for pos <= vecEnd {
-					// SAFETY: `pos >= absStart >= 0` and `pos + 16 <= absEnd <= slice.Len()`, so reading 16 bytes is strictly in bounds.
-					let chunk = unsafe simd.U8x16.Load(base + pos)
-					let mask = chunk.EqMask(needle)
+				for absEnd - pos >= 16 {
+					let mask = (unsafe simd.U8x16.Load(base + pos)).EqMask(needle)
 					if mask != 0u32 {
 						hit = pos + bits.TrailingZeros32(mask)
 						break
@@ -333,7 +337,7 @@ def ReadBuffer {
 		self.FindByteRange(b, self.readPos, self.buf.Len())
 	}
 
-	/// Finds the first relative offset of `delim` in the unread region (SIMD-accelerated first-byte scan).
+	/// Finds the first relative offset of `delim` in the unread region using 4x16B SIMD first-byte scan + `mem.Equal`.
 	pub fun FindBytes(self, delim: Slice[U8]) -> ?I64 {
 		let dlen = delim.Len()
 		if dlen == 0 {
@@ -348,20 +352,18 @@ def ReadBuffer {
 			return self.FindByte(first)
 		}
 		let maxStart = self.readPos + rem - dlen
+		let slice = self.buf.AsSlice()
 		var searchFrom = self.readPos
 		for searchFrom <= maxStart {
 			match self.FindByteRange(first, searchFrom, maxStart + 1) {
 				.None => return .None
 				.Some(relIdx) => {
 					let absIdx = self.readPos + relIdx
-					var matched = true
-					var j: I64 = 1
-					for j < dlen {
-						if self.buf[absIdx + j] != delim[j] {
-							matched = false
-							break
+					let matched = fixed (slice, delim) {
+						// SAFETY: `absIdx <= maxStart == slice.Len() - dlen`, so `absIdx + 1 .. absIdx + dlen` is in-bounds.
+						unsafe {
+							mem.Equal(slice.AsPtr() as *U8 + absIdx + 1, delim.AsPtr() as *U8 + 1, dlen - 1)
 						}
-						j += 1
 					}
 					if matched {
 						return .Some(relIdx)
