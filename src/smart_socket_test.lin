@@ -300,9 +300,9 @@ fun TestWriteBufferBackpressurePolicies(t: ^testing.Test) {
 @Test
 fun TestHeartPluginDeterministic(t: ^testing.Test) {
 	let sentCount = box (0 as I64)
-	let heart = HeartPlugin[List[U8]].New(100, 300, (_s) => {
+	let heart = HeartPlugin[List[U8]].New(100, 300) { _s =>
 		*sentCount += 1
-	})
+	}
 	let sess = Session.New(1, "127.0.0.1:9000", false, ServerOptions{}, .None, .None)
 	heart.TouchAt(1, 1000)
 	heart.CheckAt(sess, 1050)

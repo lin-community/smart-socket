@@ -20,13 +20,13 @@ pub enum StateEvent {
 /// Underlying connection and unread buffered tail bytes handed off by `Session.Hijack`.
 pub enum HijackedConn {
 	Plain(net.TcpStream, List[U8])
-	Tls(tls.TlsStream, List[U8])
+	Tls(tls.Stream, List[U8])
 	Custom(CustomTransport, List[U8])
 }
 
 enum HijackTransport {
 	Plain(net.TcpStream, Channel[Bool])
-	Tls(^tls.TlsStream)
+	Tls(^tls.Stream)
 	Custom(CustomTransport)
 }
 
@@ -93,7 +93,7 @@ def Session {
 		isTls: Bool,
 		opts: ServerOptions,
 		tcp: ?net.TcpStream,
-		counters: ?^MonitorCounters
+		counters: ?^MonitorCounters,
 	) -> Session {
 		let now = NowMs()
 		let wb = WriteBuffer.New(opts.writeQueueCap, opts.writeBatchMaxBytes, opts.backpressure)
@@ -165,7 +165,7 @@ def Session {
 	/// external coroutine. Returns `.Err(.Closed)` on double-hijack or hijack-after-close.
 	pub fun Hijack(var self) -> HijackedConn ! SocketError {
 		let st = self.state
-		let claim: ?struct(HijackTransport, List[U8]) ! SocketError = (*st).hijackMu.With((slot) => {
+		let claim: ?struct(HijackTransport, List[U8]) ! SocketError = (*st).hijackMu.With { slot =>
 			if (*slot).claimed {
 				return .Err(SocketError.New(.Closed, "session already hijacked"))
 			}
@@ -193,7 +193,7 @@ def Session {
 				}
 			}
 			.Ok(.None)
-		})
+		}
 		match claim {
 			.Err(e) => .Err(e)
 			.Ok(immediateOpt) => match immediateOpt {
@@ -326,7 +326,7 @@ def Session {
 
 	/// Stores a string attachment associated with `key` on this session (lazily allocates map).
 	pub fun SetAttachment(self, key: String, val: String) {
-		(*self.state).attachments.With((opt) => {
+		(*self.state).attachments.With { opt =>
 			match *opt {
 				.Some(m) => {
 					m.Set(key, val)
@@ -337,17 +337,17 @@ def Session {
 					*opt = .Some(m)
 				}
 			}
-		})
+		}
 	}
 
 	/// Looks up a previously stored session attachment without allocating if unset.
 	pub fun Attachment(self, key: String) -> ?String {
-		(*self.state).attachments.With((opt) => {
+		(*self.state).attachments.With { opt =>
 			match *opt {
 				.Some(m) => m.Get(key)
 				.None => .None
 			}
-		})
+		}
 	}
 
 	/// Closes the session.
@@ -358,7 +358,7 @@ def Session {
 	/// No-op if the session has already been hijacked so the hijacked connection is never closed.
 	pub fun Close(self, immediate: Bool) {
 		let st = self.state
-		let shouldProceed = (*st).hijackMu.With((slot) => {
+		let shouldProceed = (*st).hijackMu.With { slot =>
 			if (*slot).claimed {
 				return false
 			}
@@ -368,7 +368,7 @@ def Session {
 				(*st).closed.Store(true)
 			}
 			true
-		})
+		}
 		if !shouldProceed {
 			return
 		}
@@ -454,7 +454,7 @@ pub fun DispatchStateEvent[T](
 	session: Session,
 	ev: StateEvent,
 	plugins: List[Plugin[T]],
-	processor: MessageProcessor[T]
+	processor: MessageProcessor[T],
 ) {
 	var i: I64 = 0
 	for i < plugins.Len() {
@@ -477,18 +477,18 @@ fun TakeUnreadBytes(var rb: ReadBuffer) -> List[U8] {
 }
 
 fun AttachHijackSession(st: ^SessionState) -> Bool {
-	(*st).hijackMu.With((slot) => {
+	(*st).hijackMu.With { slot =>
 		if (*slot).terminated || (*st).closed.Load() {
 			false
 		} else {
 			(*slot).attached = true
 			true
 		}
-	})
+	}
 }
 
 fun EnterHijackCallback(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBuffer) -> Bool {
-	(*st).hijackMu.With((slot) => {
+	(*st).hijackMu.With { slot =>
 		if (*slot).claimed || (*slot).terminated || (*st).closed.Load() {
 			false
 		} else {
@@ -497,27 +497,27 @@ fun EnterHijackCallback(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBu
 			(*slot).readBufPtr = .Some(readBuf)
 			true
 		}
-	})
+	}
 }
 
 fun LeaveHijackCallback(st: ^SessionState) -> Bool {
-	(*st).hijackMu.With((slot) => {
+	(*st).hijackMu.With { slot =>
 		(*slot).inCallback = false
 		(*slot).transport = .None
 		(*slot).readBufPtr = .None
 		(*slot).claimed
-	})
+	}
 }
 
 fun TryMarkHijackTerminated(st: ^SessionState) -> Bool {
-	(*st).hijackMu.With((slot) => {
+	(*st).hijackMu.With { slot =>
 		if (*slot).claimed {
 			false
 		} else {
 			(*slot).terminated = true
 			true
 		}
-	})
+	}
 }
 
 fun WaitIfPaused(session: Session) -> Bool {
@@ -534,7 +534,7 @@ fun DeliverDecodedMessages[T](
 	tr: HijackTransport,
 	protocol: Protocol[T],
 	plugins: List[Plugin[T]],
-	processor: MessageProcessor[T]
+	processor: MessageProcessor[T],
 ) -> Bool {
 	let st = session.state
 	let decFn = protocol.decode

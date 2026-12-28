@@ -127,7 +127,7 @@ def[T] QuickServer[T] {
 	}
 
 	/// Enables TLS 1.3 using the provided server certificate and private key config.
-	pub fun WithTls(self, cfg: tls.TlsServerConfig) -> QuickServer[T] {
+	pub fun WithTls(self, cfg: tls.ServerConfig) -> QuickServer[T] {
 		var nextOpts = self.opts
 		nextOpts.tlsServer = .Some(cfg)
 		self.WithOptions(nextOpts)
@@ -294,13 +294,13 @@ def[T] QuickServer[T] {
 			}
 			.None => {}
 		}
-		let active = (*rt).sessions.With((m) => {
+		let active = (*rt).sessions.With { m =>
 			let out = List[Session].New()
 			for _, s in *m {
 				out.Push(s)
 			}
 			out
-		})
+		}
 		var i: I64 = 0
 		for i < active.Len() {
 			active[i].Close(true)
@@ -322,13 +322,13 @@ fun RunIdleScanner[T](rt: ^ServerRuntime[T], scanMs: I64) {
 		if !(*rt).running.Load() {
 			break
 		}
-		let snapshot = (*rt).sessions.With((m) => {
+		let snapshot = (*rt).sessions.With { m =>
 			let out = List[Session].New()
 			for _, s in *m {
 				out.Push(s)
 			}
 			out
-		})
+		}
 		let now = NowMs()
 		var i: I64 = 0
 		for i < snapshot.Len() {
@@ -409,9 +409,9 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 			isTls,
 			(*rt).opts,
 			if isTls { .None } else { .Some(stream) },
-			.Some((*rt).counters)
+			.Some((*rt).counters),
 		)
-		(*rt).sessions.With((m) => { (*m).Set(sid, session) })
+		(*rt).sessions.With { m => (*m).Set(sid, session) }
 
 		(*rt).wg.Add(1)
 		let connRt = rt
@@ -447,7 +447,7 @@ fun HandleAcceptedConn[T](rt: ^ServerRuntime[T], session: Session, tcp: net.TcpS
 			.Some(tlsCfg) => {
 				var hsTcp = tcp
 				hsTcp.SetReadTimeout(time.Duration.FromSeconds(5))
-				match tls.TlsStream.AcceptWith(hsTcp, tlsCfg) {
+				match tls.Stream.AcceptWith(hsTcp, tlsCfg) {
 					.Ok(tlsStream) => {
 						RunTlsSession(session, tlsStream, (*rt).opts, connProto, (*rt).plugins, (*rt).processor)
 					}
@@ -463,9 +463,9 @@ fun HandleAcceptedConn[T](rt: ^ServerRuntime[T], session: Session, tcp: net.TcpS
 			}
 		}
 	}
-	(*rt).sessions.With((m) => {
+	(*rt).sessions.With { m =>
 		_ = (*m).Delete(sid)
-	})
+	}
 	match (*rt).hub {
 		.Some(h) => {
 			h.RemoveSession(sid)

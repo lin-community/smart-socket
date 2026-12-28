@@ -258,7 +258,7 @@ def[T] HeartPlugin[T] {
 
 	/// Marks `session` as alive at `nowMs`.
 	pub fun TouchAt(self, sessionId: I64, nowMs: I64) {
-		self.lastSeenMs.With((m) => { (*m).Set(sessionId, nowMs) })
+		self.lastSeenMs.With { m => (*m).Set(sessionId, nowMs) }
 	}
 
 	/// Evaluates heartbeat timeout/send rules for `session` at `nowMs` without holding locks during callbacks.
@@ -267,14 +267,14 @@ def[T] HeartPlugin[T] {
 			return
 		}
 		let sid = session.Id()
-		let seen = self.lastSeenMs.With((m) => (*m).GetOr(sid, session.LastReadMs()))
+		let seen = self.lastSeenMs.With(m => (*m).GetOr(sid, session.LastReadMs()))
 		if self.timeoutMs > 0 && nowMs - seen >= self.timeoutMs {
 			session.Close(true)
 			return
 		}
-		let sent = self.lastSentMs.With((m) => (*m).GetOr(sid, 0))
+		let sent = self.lastSentMs.With(m => (*m).GetOr(sid, 0))
 		if self.heartIntervalMs > 0 && nowMs - seen >= self.heartIntervalMs && nowMs - sent >= self.heartIntervalMs {
-			self.lastSentMs.With((m) => { (*m).Set(sid, nowMs) })
+			self.lastSentMs.With { m => (*m).Set(sid, nowMs) }
 			let fnSend = self.sendHeart
 			fnSend(session)
 		}
@@ -294,7 +294,7 @@ def[T] HeartPlugin[T] {
 			preProcess: (s: Session, msg: T) => {
 				let now = time.NowNanos() / 1_000_000
 				let sid = s.Id()
-				seenMu.With((m) => { (*m).Set(sid, now) })
+				seenMu.With { m => (*m).Set(sid, now) }
 				!fnResp(msg)
 			}
 			onStateEvent: (s: Session, ev: StateEvent) => {
@@ -302,35 +302,35 @@ def[T] HeartPlugin[T] {
 				let now = time.NowNanos() / 1_000_000
 				match ev {
 					.NewSession => {
-						seenMu.With((m) => { (*m).Set(sid, now) })
+						seenMu.With { m => (*m).Set(sid, now) }
 					}
 					.ReadIdle => {
-						let seen = seenMu.With((m) => (*m).GetOr(sid, s.LastReadMs()))
+						let seen = seenMu.With(m => (*m).GetOr(sid, s.LastReadMs()))
 						if timeoutMs > 0 && now - seen >= timeoutMs {
 							s.Close(true)
 							return
 						}
-						let sent = sentMu.With((m) => (*m).GetOr(sid, 0))
+						let sent = sentMu.With(m => (*m).GetOr(sid, 0))
 						if intervalMs > 0 && now - seen >= intervalMs && now - sent >= intervalMs {
-							sentMu.With((m) => { (*m).Set(sid, now) })
+							sentMu.With { m => (*m).Set(sid, now) }
 							fnSend(s)
 						}
 					}
 					.SessionClosed => {
-						seenMu.With((m) => {
+						seenMu.With { m =>
 							_ = (*m).Delete(sid)
-						})
-						sentMu.With((m) => {
+						}
+						sentMu.With { m =>
 							_ = (*m).Delete(sid)
-						})
+						}
 					}
 					.SessionHijacked => {
-						seenMu.With((m) => {
+						seenMu.With { m =>
 							_ = (*m).Delete(sid)
-						})
-						sentMu.With((m) => {
+						}
+						sentMu.With { m =>
 							_ = (*m).Delete(sid)
-						})
+						}
 					}
 					_ => {}
 				}
@@ -421,7 +421,7 @@ def[T] RateLimiterPlugin[T] {
 		sessionBurst: F64,
 		globalRatePerSec: F64,
 		globalBurst: F64,
-		disconnectOnLimit: Bool
+		disconnectOnLimit: Bool,
 	) -> RateLimiterPlugin[T] {
 		let now = time.NowNanos() / 1_000_000
 		let sBurst = if sessionBurst > 0.0 {
@@ -451,21 +451,21 @@ def[T] RateLimiterPlugin[T] {
 
 	/// Adds an IP address to the deny blacklist.
 	pub fun AddBlacklist(self, ip: String) {
-		self.state.With((st) => { (*st).blacklist.Set(ip, true) })
+		self.state.With { st => (*st).blacklist.Set(ip, true) }
 	}
 
 	/// Adds an IP address to the allow whitelist (enabling whitelist mode).
 	pub fun AddWhitelist(self, ip: String) {
-		self.state.With((st) => {
+		self.state.With { st =>
 			(*st).useWhitelist = true
 			(*st).whitelist.Set(ip, true)
-		})
+		}
 	}
 
 	/// Returns `true` if `remoteAddr` passes blacklist/whitelist checks.
 	pub fun AllowAddr(self, remoteAddr: String) -> Bool {
 		let ip = ExtractRemoteIp(remoteAddr)
-		self.state.With((st) => {
+		self.state.With { st =>
 			if (*st).blacklist.Has(ip) {
 				return false
 			}
@@ -473,12 +473,12 @@ def[T] RateLimiterPlugin[T] {
 				return false
 			}
 			true
-		})
+		}
 	}
 
 	/// Deterministic token-bucket check at explicit monotonic `nowMs`.
 	pub fun AllowMessageAt(self, sessionId: I64, nowMs: I64) -> Bool {
-		self.state.With((st) => {
+		self.state.With { st =>
 			if (*st).globalRatePerSec > 0.0 {
 				var gb = (*st).globalBucket
 				let okGlobal = ConsumeBucket(var gb, (*st).globalRatePerSec, (*st).globalBurst, nowMs)
@@ -496,7 +496,7 @@ def[T] RateLimiterPlugin[T] {
 				}
 			}
 			true
-		})
+		}
 	}
 
 	/// Checks whether a message for `sessionId` is allowed right now.
@@ -506,9 +506,9 @@ def[T] RateLimiterPlugin[T] {
 
 	/// Removes token-bucket state for a closed session.
 	pub fun RemoveSession(self, sessionId: I64) {
-		self.state.With((st) => {
+		self.state.With { st =>
 			_ = (*st).sessionBuckets.Delete(sessionId)
-		})
+		}
 	}
 
 	/// Converts this rate limiter into a `Plugin[T]`.
@@ -517,7 +517,7 @@ def[T] RateLimiterPlugin[T] {
 		Plugin[T]{
 			shouldAccept: (addr: String) => {
 				let ip = ExtractRemoteIp(addr)
-				stateMu.With((st) => {
+				stateMu.With { st =>
 					if (*st).blacklist.Has(ip) {
 						return false
 					}
@@ -525,12 +525,12 @@ def[T] RateLimiterPlugin[T] {
 						return false
 					}
 					true
-				})
+				}
 			}
 			preProcess: (s: Session, _msg: T) => {
 				let now = time.NowNanos() / 1_000_000
 				let sid = s.Id()
-				let .(allowed, shouldClose) = stateMu.With((st) => {
+				let .(allowed, shouldClose) = stateMu.With { st =>
 					var ok = true
 					if (*st).globalRatePerSec > 0.0 {
 						var gb = (*st).globalBucket
@@ -543,7 +543,7 @@ def[T] RateLimiterPlugin[T] {
 						(*st).sessionBuckets.Set(sid, sb)
 					}
 					.(ok, !ok && (*st).disconnectOnLimit)
-				})
+				}
 				if shouldClose {
 					s.Close(true)
 				}
@@ -553,15 +553,15 @@ def[T] RateLimiterPlugin[T] {
 				match ev {
 					.SessionClosed => {
 						let sid = s.Id()
-						stateMu.With((st) => {
+						stateMu.With { st =>
 							_ = (*st).sessionBuckets.Delete(sid)
-						})
+						}
 					}
 					.SessionHijacked => {
 						let sid = s.Id()
-						stateMu.With((st) => {
+						stateMu.With { st =>
 							_ = (*st).sessionBuckets.Delete(sid)
-						})
+						}
 					}
 					_ => {}
 				}

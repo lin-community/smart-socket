@@ -135,7 +135,7 @@ pub struct ServerOptions {
 	pub idleScanMs: I64 = 0
 	pub backpressure: BackpressurePolicy = .Block
 	pub noDelay: Bool = true
-	pub tlsServer: ?tls.TlsServerConfig = .None
+	pub tlsServer: ?tls.ServerConfig = .None
 }
 
 def ServerOptions {

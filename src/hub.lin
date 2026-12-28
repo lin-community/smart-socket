@@ -37,8 +37,8 @@ def SessionHub {
 	/// Adds `session` to `group` (idempotent) and publishes a fresh COW snapshot.
 	pub fun Join(self, group: String, session: Session) {
 		let sid = session.Id()
-		self.state.With((st) => {
-			var members = (*st).groups.GetOr(group, Map[I64, Session].New())
+		self.state.With { st =>
+			let members = (*st).groups.GetOr(group, Map[I64, Session].New())
 			let alreadyIn = members.Has(sid)
 			members.Set(sid, session)
 			(*st).groups.Set(group, members)
@@ -49,17 +49,17 @@ def SessionHub {
 				(*st).snapshots.Set(group, BuildSnapshot(members))
 				(*st).allSnapshot = .None
 			}
-		})
+		}
 	}
 
 	/// Removes `session` from `group` and refreshes its COW snapshot.
 	pub fun Leave(self, group: String, session: Session) {
 		let sid = session.Id()
-		self.state.With((st) => {
+		self.state.With { st =>
 			var changed = false
 			match (*st).groups.Get(group) {
 				.Some(members) => {
-					var m = members
+					let m = members
 					if m.Delete(sid) {
 						changed = true
 						if m.Len() == 0 {
@@ -94,12 +94,12 @@ def SessionHub {
 				}
 				.None => {}
 			}
-		})
+		}
 	}
 
 	/// Removes session `id` from every group it joined (safe to call on `SessionClosed`).
 	pub fun RemoveSession(self, id: I64) {
-		self.state.With((st) => {
+		self.state.With { st =>
 			let gsOpt = (*st).memberGroups.Get(id)
 			_ = (*st).memberGroups.Delete(id)
 			match gsOpt {
@@ -110,7 +110,7 @@ def SessionHub {
 						let g = gs[i]
 						match (*st).groups.Get(g) {
 							.Some(members) => {
-								var m = members
+								let m = members
 								if m.Delete(id) {
 									changed = true
 									if m.Len() == 0 {
@@ -132,17 +132,17 @@ def SessionHub {
 				}
 				.None => {}
 			}
-		})
+		}
 	}
 
 	/// Returns the immutable COW snapshot for `group` in O(1) with zero allocation.
 	fun GroupSnapshot(self, group: String) -> ?List[Session] {
-		self.state.With((st) => (*st).snapshots.Get(group))
+		self.state.With(st => (*st).snapshots.Get(group))
 	}
 
 	/// Returns the deduplicated immutable snapshot across all groups (cached across broadcasts).
 	fun AllSnapshot(self) -> List[Session] {
-		self.state.With((st) => {
+		self.state.With { st =>
 			match (*st).allSnapshot {
 				.Some(cached) => cached
 				.None => {
@@ -160,7 +160,7 @@ def SessionHub {
 					out
 				}
 			}
-		})
+		}
 	}
 
 	/// Fans out a pre-encoded `rawFrame` to every live session in `group`.
@@ -235,16 +235,16 @@ def SessionHub {
 
 	/// Returns the number of sessions currently in `group`.
 	pub fun GroupLen(self, group: String) -> I64 {
-		self.state.With((st) => {
+		self.state.With { st =>
 			match (*st).groups.Get(group) {
 				.Some(m) => m.Len()
 				.None => 0
 			}
-		})
+		}
 	}
 
 	/// Returns the number of non-empty groups managed by this hub.
 	pub fun TotalGroups(self) -> I64 {
-		self.state.With((st) => (*st).groups.Len())
+		self.state.With(st => (*st).groups.Len())
 	}
 }

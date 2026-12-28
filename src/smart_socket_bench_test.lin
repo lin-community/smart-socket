@@ -25,7 +25,7 @@ fun BenchLengthFieldDecode1K(b: ^testing.Bench) {
 	let wire = Build100StickyFrames(proto)
 	let rb = box ReadBuffer.New(wire.Len() + 16, wire.Len() + 1024)
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*rb).Clear()
 		_ = (*rb).Append(wire.AsSlice())
 		var decoded: I64 = 0
@@ -41,7 +41,7 @@ fun BenchLengthFieldDecode1K(b: ^testing.Bench) {
 			}
 		}
 		b.Keep(decoded)
-	})
+	}
 }
 
 @Bench
@@ -55,13 +55,13 @@ fun BenchLengthFieldZeroCopy1K(b: ^testing.Bench) {
 		.Ok(.())
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*rb).Clear()
 		_ = (*rb).Append(wire.AsSlice())
 		*decoded = 0
 		_ = DecodeLengthFramesZeroCopy(rb, 4, false, 4096, onFrame)
 		b.Keep(*decoded)
-	})
+	}
 }
 
 @Bench
@@ -76,12 +76,12 @@ fun BenchFindBytesSimd4K(b: ^testing.Bench) {
 	let rb = box ReadBuffer.New(4096, 8192)
 	_ = (*rb).Append(data.AsSlice())
 	b.SetBytes(4096)
-	b.Iter(() => {
+	b.Iter { =>
 		match (*rb).FindBytes(b"\r\n\r\n") {
 			.Some(idx) => b.Keep(idx)
 			.None => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
@@ -97,7 +97,7 @@ fun BenchWriteBatchCoalesce100(b: ^testing.Bench) {
 	let batchBuf = box List[U8].WithCapacity(8192)
 	let carry = box Option[WriteItem].None
 	b.SetBytes(100 * 64)
-	b.Iter(() => {
+	b.Iter { =>
 		var k: I64 = 0
 		for k < 100 {
 			_ = wb.EnqueueShared(shared, false)
@@ -108,7 +108,7 @@ fun BenchWriteBatchCoalesce100(b: ^testing.Bench) {
 			.Single(p, _) => b.Keep(p.Len())
 			.Closed => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -121,13 +121,13 @@ fun BenchReadBufferCompact(b: ^testing.Bench) {
 		k += 1
 	}
 	b.SetBytes(chunk.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*rb).Clear()
 		_ = (*rb).Append(chunk.AsSlice())
 		(*rb).Consume(chunk.Len() / 2)
 		(*rb).Compact()
 		b.Keep((*rb).ReadableLen())
-	})
+	}
 }
 
 @Bench
@@ -136,10 +136,10 @@ fun BenchMonitorSnapshot(b: ^testing.Bench) {
 	mon.RecordAccepted()
 	mon.RecordMessageIn()
 	mon.RecordBytesIn(128)
-	b.Iter(() => {
+	b.Iter { =>
 		let snap = mon.Snapshot()
 		b.Keep(snap.bytesIn + snap.activeSessions)
-	})
+	}
 }
 
 @Bench
@@ -147,11 +147,11 @@ fun BenchEchoRoundTrip(b: ^testing.Bench) {
 	let proto = LengthFieldProtocol(4, false, 4096)
 	let enc = proto.encode
 	let replyCh = Channel[I64].New(1)
-	let srvProc = MessageProcessor[List[U8]].FromHandler((s, msg) => {
+	let srvProc = MessageProcessor[List[U8]].FromHandler { s, msg =>
 		var out = List[U8].WithCapacity(msg.Len() + 4)
 		_ = enc(msg, var out)
 		_ = s.WriteOwned(var out)
-	})
+	}
 	var server = QuickServer[List[U8]].New(proto, srvProc)
 	match server.Listen("127.0.0.1", 0u16) {
 		.Ok(_) => {}
@@ -164,9 +164,9 @@ fun BenchEchoRoundTrip(b: ^testing.Bench) {
 			return
 		}
 	}
-	let cProc = MessageProcessor[List[U8]].FromHandler((_s, msg) => {
+	let cProc = MessageProcessor[List[U8]].FromHandler { _s, msg =>
 		_ = replyCh.TrySend(msg.Len())
-	})
+	}
 	var client = QuickClient[List[U8]].New(proto, cProc)
 	let sess = match client.Connect("127.0.0.1:" + server.Port().ToString()) {
 		.Ok(s) => s
@@ -184,13 +184,13 @@ fun BenchEchoRoundTrip(b: ^testing.Bench) {
 	var req = List[U8].WithCapacity(68)
 	_ = enc(payload, var req)
 	b.SetBytes(req.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		_ = sess.WriteFlush(req.AsSlice())
 		match replyCh.RecvTimeoutMs(2_000) {
 			.Ok(n) => b.Keep(n)
 			_ => b.Keep(0)
 		}
-	})
+	}
 	client.Close()
 	server.Shutdown()
 }
@@ -199,11 +199,11 @@ fun BenchEchoRoundTrip(b: ^testing.Bench) {
 fun BenchConcurrentEcho16(b: ^testing.Bench) {
 	let proto = LengthFieldProtocol(4, false, 4096)
 	let enc = proto.encode
-	let srvProc = MessageProcessor[List[U8]].FromHandler((s, msg) => {
+	let srvProc = MessageProcessor[List[U8]].FromHandler { s, msg =>
 		var out = List[U8].WithCapacity(msg.Len() + 4)
 		_ = enc(msg, var out)
 		_ = s.WriteOwned(var out)
-	})
+	}
 	var server = QuickServer[List[U8]].New(proto, srvProc)
 	match server.Listen("127.0.0.1", 0u16) {
 		.Ok(_) => {}
@@ -225,9 +225,9 @@ fun BenchConcurrentEcho16(b: ^testing.Bench) {
 	for i < nConns {
 		let ch = Channel[I64].New(1)
 		chs.Push(ch)
-		var c = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler((_s, msg) => {
+		var c = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler { _s, msg =>
 			_ = ch.TrySend(msg.Len())
-		}))
+		})
 		match c.Connect(addr) {
 			.Ok(s) => {
 				sessions.Push(s)
@@ -250,7 +250,7 @@ fun BenchConcurrentEcho16(b: ^testing.Bench) {
 	_ = enc(payload, var req)
 	let sharedReq = SharedBytes.FromOwned(var req)
 	b.SetBytes(nConns * sharedReq.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let wg = sync.WaitGroup.New()
 		var ci: I64 = 0
 		for ci < nConns {
@@ -266,7 +266,7 @@ fun BenchConcurrentEcho16(b: ^testing.Bench) {
 		}
 		wg.Wait()
 		b.Keep(nConns)
-	})
+	}
 	i = 0
 	for i < clients.Len() {
 		var c = clients[i]
@@ -280,11 +280,11 @@ fun BenchConcurrentEcho16(b: ^testing.Bench) {
 fun BenchUdpEchoRoundTrip(b: ^testing.Bench) {
 	let proto = LengthFieldProtocol(4, false, 4096)
 	let enc = proto.encode
-	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, UdpOptions{ recvTimeoutMs: 50 }).OnMessage((s, msg) => {
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, UdpOptions{ recvTimeoutMs: 50 }).OnMessage { s, msg =>
 		var out = List[U8].WithCapacity(msg.Len() + 4)
 		_ = enc(msg, var out)
 		_ = s.Send(out.AsSlice())
-	})
+	}
 	match srv.Start() {
 		.Ok(_) => {}
 		.Err(_) => return
@@ -305,13 +305,13 @@ fun BenchUdpEchoRoundTrip(b: ^testing.Bench) {
 	var req = List[U8].WithCapacity(68)
 	_ = enc(payload, var req)
 	b.SetBytes(req.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		_ = (*cli).Send(req.AsSlice())
 		match (*cli).Recv() {
 			.Ok(m) => b.Keep(m.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 	(*cli).Close()
 	srv.Stop()
 }
@@ -347,8 +347,8 @@ fun BenchHubBroadcastShared500(b: ^testing.Bench) {
 	}
 	let shared = SharedBytes.FromOwned(var raw)
 	b.SetBytes(n * shared.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let sent = hub.BroadcastShared("bench500", shared)
 		b.Keep(sent)
-	})
+	}
 }

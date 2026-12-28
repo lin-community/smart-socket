@@ -227,7 +227,7 @@ pub fun FixedLengthProtocol(frameLen: I64) -> Protocol[List[U8]] {
 			if payload.Len() != frameLen {
 				return .Err(SocketError.New(
 					.InvalidInput,
-					"payload length " + payload.Len().ToString() + " != fixed frameLen " + frameLen.ToString()
+					"payload length " + payload.Len().ToString() + " != fixed frameLen " + frameLen.ToString(),
 				))
 			}
 			out.AppendSlice(payload.AsSlice())
@@ -299,7 +299,7 @@ pub fun DecodeLengthFramesZeroCopy(
 	headerBytes: I64,
 	includeHeaderLen: Bool,
 	maxFrameBytes: I64,
-	onFrame: (Slice[U8]) -> Unit ! SocketError
+	onFrame: (Slice[U8]) -> Unit ! SocketError,
 ) -> I64 ! SocketError {
 	var count: I64 = 0
 	for true {
@@ -343,11 +343,11 @@ def[T] SwitchableProtocol[T] {
 		let mu = self.inner
 		Protocol[T]{
 			decode: (var buf) => {
-				let dec = mu.With((p) => (*p).decode)
+				let dec = mu.With(p => (*p).decode)
 				dec(var buf)
 			}
 			encode: (msg, var out) => {
-				let enc = mu.With((p) => (*p).encode)
+				let enc = mu.With(p => (*p).encode)
 				enc(msg, var out)
 			}
 		}

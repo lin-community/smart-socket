@@ -179,7 +179,7 @@ def ReadBuffer {
 	}
 
 	/// Prepares free tail space (compacting if needed) and reads directly from a TLS stream.
-	pub fun ReadFromTls(var self, var stream: tls.TlsStream, maxChunk: I64) -> I64 ! SocketError {
+	pub fun ReadFromTls(var self, var stream: tls.Stream, maxChunk: I64) -> I64 ! SocketError {
 		let take = try self.PrepareReadSpace(maxChunk)
 		match stream.Read(self.buf, take) {
 			.Ok(n) => .Ok(n)
@@ -197,7 +197,7 @@ def ReadBuffer {
 	pub fun ReadFromCustom(
 		var self,
 		readInto: (List[U8], I64) -> I64 ! SocketError,
-		maxChunk: I64
+		maxChunk: I64,
 	) -> I64 ! SocketError {
 		let take = try self.PrepareReadSpace(maxChunk)
 		readInto(self.buf, take)
@@ -241,7 +241,7 @@ def ReadBuffer {
 		self,
 		headerBytes: I64,
 		includeHeaderLen: Bool,
-		maxFrameBytes: I64
+		maxFrameBytes: I64,
 	) -> ?struct(I64, I64) ! SocketError {
 		if headerBytes != 2 && headerBytes != 4 {
 			return .Err(SocketError.New(.InvalidConfig, "headerBytes must be 2 or 4"))
@@ -279,7 +279,7 @@ def ReadBuffer {
 		if bodyLen > maxLen {
 			return .Err(SocketError.New(
 				.LimitExceeded,
-				"frame length " + bodyLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString()
+				"frame length " + bodyLen.ToString() + " exceeds maxFrameBytes " + maxLen.ToString(),
 			))
 		}
 		let totalLen = headerBytes + bodyLen

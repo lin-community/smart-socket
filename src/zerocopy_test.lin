@@ -141,14 +141,14 @@ fun TestPeekLengthFieldAndZeroCopyDecode(t: ^testing.Test) {
 	// Append rest and zero-copy decode all 10 frames.
 	_ = t.AssertOk((*rb).Append(wire.AsSlice()[6..wire.Len()]))
 	let seen = box (0 as I64)
-	let decoded = t.AssertOk(DecodeLengthFramesZeroCopy(rb, 4, false, 64, (slice) => {
+	let decoded = t.AssertOk(DecodeLengthFramesZeroCopy(rb, 4, false, 64) { slice =>
 		let expected = "item-" + (*seen).ToString()
 		if String.FromBytes(slice) != expected {
 			return .Err(SocketError.New(.Protocol, "mismatch"))
 		}
 		*seen += 1
 		.Ok(.())
-	}))
+	})
 	t.Equal(decoded, 10)
 	t.Equal(*seen, 10)
 	t.Equal((*rb).ReadableLen(), 0)

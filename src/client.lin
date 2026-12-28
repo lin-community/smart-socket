@@ -10,7 +10,7 @@ pub struct QuickClient[T] {
 	protocol: Protocol[T]
 	processor: MessageProcessor[T]
 	opts: ServerOptions
-	tlsConfig: ?tls.TlsConfig
+	tlsConfig: ?tls.Config
 	plugins: List[Plugin[T]]
 	nextId: atomic.I64
 	activeSession: ?Session
@@ -47,7 +47,7 @@ def[T] QuickClient[T] {
 	}
 
 	/// Enables TLS 1.3 client handshake using `cfg`.
-	pub fun WithTls(self, cfg: tls.TlsConfig) -> QuickClient[T] {
+	pub fun WithTls(self, cfg: tls.Config) -> QuickClient[T] {
 		QuickClient[T]{
 			protocol: self.protocol
 			processor: self.processor
@@ -104,7 +104,7 @@ def[T] QuickClient[T] {
 
 		match self.tlsConfig {
 			.Some(cfg) => {
-				let tlsStream = match tls.TlsStream.ConnectWith(tcp, cfg) {
+				let tlsStream = match tls.Stream.ConnectWith(tcp, cfg) {
 					.Ok(ts) => ts
 					.Err(e) => {
 						tcp.Close()

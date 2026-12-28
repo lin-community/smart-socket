@@ -61,7 +61,7 @@ fun RunStickyUpgradeScenario(t: ^testing.Test, useTls: Bool) {
 		process: (s, msg) => match msg {
 			.Line(line) => {
 				if line == "UPGRADE" {
-					match switches.With((m) => (*m).Get(s.Id())) {
+					match switches.With(m => (*m).Get(s.Id())) {
 						.Some(sw) => sw.Switch(frameProto)
 						.None => {}
 					}
@@ -73,19 +73,19 @@ fun RunStickyUpgradeScenario(t: ^testing.Test, useTls: Bool) {
 		}
 		onStateEvent: (s, ev) => match ev {
 			.SessionClosed => {
-				switches.With((m) => {
+				switches.With { m =>
 					_ = (*m).Delete(s.Id())
-				})
+				}
 			}
 			_ => {}
 		}
 	}
 
-	var server = QuickServer[UpgradeMsg].New(lineProto, srvProc).WithProtocolFactory((s) => {
+	var server = QuickServer[UpgradeMsg].New(lineProto, srvProc).WithProtocolFactory { s =>
 		let sw = SwitchableProtocol[UpgradeMsg].New(lineProto)
-		switches.With((m) => { (*m).Set(s.Id(), sw) })
+		switches.With { m => (*m).Set(s.Id(), sw) }
 		sw.AsProtocol()
-	})
+	}
 	var certDerOpt: ?List[U8] = .None
 	if useTls {
 		var seed: Array[U8, 32] = Array.Zero()
@@ -93,7 +93,7 @@ fun RunStickyUpgradeScenario(t: ^testing.Test, useTls: Bool) {
 		seed[1] = 0x22u8
 		seed[31] = 0x99u8
 		let certDer = BuildSelfSignedEd25519CertDer(seed)
-		let tlsCfg = tls.TlsServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
+		let tlsCfg = tls.ServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
 		certDerOpt = .Some(certDer)
 		server = server.WithTls(tlsCfg)
 	}
@@ -110,14 +110,14 @@ fun RunStickyUpgradeScenario(t: ^testing.Test, useTls: Bool) {
 	if useTls {
 		let certDer = t.AssertSome(certDerOpt)
 		let cert = t.AssertOk(crypto.X509Cert.ParseDer(certDer.AsSlice()))
-		let cCfg = tls.TlsConfig{
+		let cCfg = tls.Config{
 			serverName: "localhost"
 			alpn: []
 			customRoots: [cert]
 			insecureSkipVerify: false
 		}
 		let raw = t.AssertOk(net.TcpStream.Connect(target))
-		var ts = t.AssertOk(tls.TlsStream.ConnectWith(raw, cCfg))
+		var ts = t.AssertOk(tls.Stream.ConnectWith(raw, cCfg))
 		_ = t.AssertOk(ts.Write(sticky.AsSlice()))
 		match frameCh.RecvTimeoutMs(3_000) {
 			.Ok(s) => t.Equal(s, "STICKY-BINARY-OK")
@@ -176,38 +176,42 @@ fun TestCustomTransportAdapterAndHandshakeFail(t: ^testing.Test) {
 			_ => {}
 		}
 	}
-	var server = QuickServer[List[U8]].New(proto, srvProc).WithHub(hub).WithMonitor(mon).WithTransportAdapter((tcp) => {
-		let st = box tcp
-		.Ok(CustomTransport{
-			readInto: (buf, maxChunk) => {
-				let tmp = List[U8].WithCapacity(maxChunk)
-				match (*st).Read(tmp, maxChunk) {
-					.Ok(n) => {
-						var i: I64 = 0
-						for i < n {
-							buf.Push(tmp[i] ^ key)
-							i += 1
+	var server = QuickServer[List[U8]]
+		.New(proto, srvProc)
+		.WithHub(hub)
+		.WithMonitor(mon)
+		.WithTransportAdapter { tcp =>
+			let st = box tcp
+			.Ok(CustomTransport{
+				readInto: (buf, maxChunk) => {
+					let tmp = List[U8].WithCapacity(maxChunk)
+					match (*st).Read(tmp, maxChunk) {
+						.Ok(n) => {
+							var i: I64 = 0
+							for i < n {
+								buf.Push(tmp[i] ^ key)
+								i += 1
+							}
+							.Ok(n)
 						}
-						.Ok(n)
-					}
-					.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock {
-						.Err(SocketError.New(.Timeout, e.message))
-					} else {
-						.Err(SocketError.New(.Io, e.message))
+						.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock {
+							.Err(SocketError.New(.Timeout, e.message))
+						} else {
+							.Err(SocketError.New(.Io, e.message))
+						}
 					}
 				}
-			}
-			writeAll: (data) => {
-				let enc = XorBytes(data, key)
-				match (*st).Write(enc.AsSlice()) {
-					.Ok(_) => .Ok(.())
-					.Err(e) => .Err(SocketError.New(.Io, e.message))
+				writeAll: (data) => {
+					let enc = XorBytes(data, key)
+					match (*st).Write(enc.AsSlice()) {
+						.Ok(_) => .Ok(.())
+						.Err(e) => .Err(SocketError.New(.Io, e.message))
+					}
 				}
-			}
-			setReadTimeoutMs: (ms) => { (*st).SetReadTimeout(time.Duration.FromMillis(ms)) }
-			close: () => { (*st).Close() }
-		})
-	})
+				setReadTimeoutMs: (ms) => { (*st).SetReadTimeout(time.Duration.FromMillis(ms)) }
+				close: () => { (*st).Close() }
+			})
+		}
 	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
 	_ = t.AssertOk(server.Start())
 
@@ -233,15 +237,18 @@ fun TestCustomTransportAdapterAndHandshakeFail(t: ^testing.Test) {
 	// Failing transport handshake must never trigger NewSession and must increment totalErrors.
 	let newSessions = box atomic.I64.New(0)
 	let failMon = MonitorPlugin[List[U8]].New()
-	var failSrv = QuickServer[List[U8]].New(proto, MessageProcessor[List[U8]]{
-		process: (_s, _m) => {}
-		onStateEvent: (_s, ev) => match ev {
-			.NewSession => {
-				_ = (*newSessions).FetchAdd(1)
+	var failSrv = QuickServer[List[U8]]
+		.New(proto, MessageProcessor[List[U8]]{
+			process: (_s, _m) => {}
+			onStateEvent: (_s, ev) => match ev {
+				.NewSession => {
+					_ = (*newSessions).FetchAdd(1)
+				}
+				_ => {}
 			}
-			_ => {}
-		}
-	}).WithMonitor(failMon).WithTransportAdapter((_tcp) => .Err(SocketError.New(.Tls, "handshake rejected")))
+		})
+		.WithMonitor(failMon)
+		.WithTransportAdapter(_tcp => .Err(SocketError.New(.Tls, "handshake rejected")))
 	_ = t.AssertOk(failSrv.Listen("127.0.0.1", 0u16))
 	_ = t.AssertOk(failSrv.Start())
 	var badCli = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + failSrv.Port().ToString()))))

@@ -24,17 +24,20 @@ fun TestUdpSessionReuseAndAttachment(t: ^testing.Test) {
 	let connects = box atomic.I64.New(0)
 	let messages = box atomic.I64.New(0)
 	let lastCount = box atomic.I64.New(0)
-	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, UdpOptions{}).OnConnect((s) => {
-		_ = (*connects).FetchAdd(1)
-		s.SetAttachment("tag", "device-1")
-	}).OnMessage((s, msg) => {
-		let n = (*messages).FetchAdd(1) + 1
-		if s.Attachment("tag") == .Some("device-1") {
-			(*lastCount).Store(n)
+	var srv = UdpServer[List[U8]]
+		.New("127.0.0.1:0", proto, UdpOptions{})
+		.OnConnect { s =>
+			_ = (*connects).FetchAdd(1)
+			s.SetAttachment("tag", "device-1")
 		}
-		let reply = EncodeUdpFrame(proto, String.FromBytes(msg.AsSlice()))
-		_ = s.Send(reply.AsSlice())
-	})
+		.OnMessage { s, msg =>
+			let n = (*messages).FetchAdd(1) + 1
+			if s.Attachment("tag") == .Some("device-1") {
+				(*lastCount).Store(n)
+			}
+			let reply = EncodeUdpFrame(proto, String.FromBytes(msg.AsSlice()))
+			_ = s.Send(reply.AsSlice())
+		}
 	_ = t.AssertOk(srv.Start())
 	let addr = "127.0.0.1:" + srv.BoundPort().ToString()
 
@@ -60,9 +63,9 @@ fun TestUdpSessionTtlEviction(t: ^testing.Test) {
 	let proto = LengthFieldProtocol(4, false, 1024)
 	let closedCh = Channel[Bool].New(2)
 	let opts = UdpOptions{ sessionTtlMs: 80; sweepIntervalMs: 30; recvTimeoutMs: 50 }
-	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnClose((_s) => {
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnClose { _s =>
 		_ = closedCh.TrySend(true)
-	})
+	}
 	_ = t.AssertOk(srv.Start())
 	var cli = t.AssertOk(UdpClient[List[U8]].Dial("127.0.0.1:" + srv.BoundPort().ToString(), proto, 1_000))
 	let wire = EncodeUdpFrame(proto, "ping")
@@ -83,9 +86,9 @@ fun TestUdpFloodCapRejectsFourthPeer(t: ^testing.Test) {
 	let proto = LengthFieldProtocol(4, false, 1024)
 	let connects = box atomic.I64.New(0)
 	let opts = UdpOptions{ maxSessions: 3; recvTimeoutMs: 50 }
-	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnConnect((_s) => {
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnConnect { _s =>
 		_ = (*connects).FetchAdd(1)
-	})
+	}
 	_ = t.AssertOk(srv.Start())
 	let addr = "127.0.0.1:" + srv.BoundPort().ToString()
 
@@ -118,13 +121,13 @@ fun TestUdpShardedWorkersOrderedAndConcurrent(t: ^testing.Test) {
 	let opts = UdpOptions{ workerCount: 4; workerQueueCap: 1_024; recvTimeoutMs: 50 }
 	let seqOrder = Mutex[List[String]].New(List[String].New())
 	let orderDone = Channel[Bool].New(1)
-	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnMessage((s, msg) => {
+	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnMessage { s, msg =>
 		let text = String.FromBytes(msg.AsSlice())
 		if text.StartsWith("seq-") {
-			let n = seqOrder.With((xs) => {
+			let n = seqOrder.With { xs =>
 				(*xs).Push(text)
 				(*xs).Len()
-			})
+			}
 			if n == 100 {
 				_ = orderDone.TrySend(true)
 			}
@@ -132,7 +135,7 @@ fun TestUdpShardedWorkersOrderedAndConcurrent(t: ^testing.Test) {
 			let reply = EncodeUdpFrame(proto, text)
 			_ = s.Send(reply.AsSlice())
 		}
-	})
+	}
 	_ = t.AssertOk(srv.Start())
 	let addr = "127.0.0.1:" + srv.BoundPort().ToString()
 
@@ -203,7 +206,9 @@ fun TestUdpShardedWorkersOrderedAndConcurrent(t: ^testing.Test) {
 fun TestUdpQueueFullBackpressureAndFastStop(t: ^testing.Test) {
 	let proto = LengthFieldProtocol(4, false, 1024)
 	let opts = UdpOptions{ workerCount: 1; workerQueueCap: 2; recvTimeoutMs: 50 }
-	var srv = UdpServer[List[U8]].New("127.0.0.1:0", proto, opts).OnMessage((_s, _msg) => { time.SleepMillis(40) })
+	var srv = UdpServer[List[U8]]
+		.New("127.0.0.1:0", proto, opts)
+		.OnMessage { _s, _msg => time.SleepMillis(40) }
 	_ = t.AssertOk(srv.Start())
 	var cli = t.AssertOk(UdpClient[List[U8]].Dial("127.0.0.1:" + srv.BoundPort().ToString(), proto, 500))
 	var i: I64 = 0

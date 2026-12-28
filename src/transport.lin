@@ -42,12 +42,7 @@ fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 	true
 }
 
-fun WriteAllTlsStream(
-	var stream: tls.TlsStream,
-	data: Slice[U8],
-	wb: WriteBuffer,
-	counters: ?^MonitorCounters
-) -> Bool {
+fun WriteAllTlsStream(var stream: tls.Stream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
 	var off: I64 = 0
 	let total = data.Len()
 	for off < total {
@@ -75,7 +70,7 @@ fun WriteAllCustom(
 	writeAll: (Slice[U8]) -> Unit ! SocketError,
 	data: Slice[U8],
 	wb: WriteBuffer,
-	counters: ?^MonitorCounters
+	counters: ?^MonitorCounters,
 ) -> Bool {
 	let total = data.Len()
 	if total <= 0 {
@@ -101,7 +96,7 @@ fun FlushBatchTcp(
 	var tcp: net.TcpStream,
 	batchBuf: List[U8],
 	wb: WriteBuffer,
-	counters: ?^MonitorCounters
+	counters: ?^MonitorCounters,
 ) -> Bool {
 	match batch {
 		.Closed => false
@@ -128,10 +123,10 @@ fun FlushBatchTcp(
 
 fun FlushBatchTls(
 	batch: WriteBatch,
-	var stream: tls.TlsStream,
+	var stream: tls.Stream,
 	batchBuf: List[U8],
 	wb: WriteBuffer,
-	counters: ?^MonitorCounters
+	counters: ?^MonitorCounters,
 ) -> Bool {
 	match batch {
 		.Closed => false
@@ -161,7 +156,7 @@ fun FlushBatchCustom(
 	writeAll: (Slice[U8]) -> Unit ! SocketError,
 	batchBuf: List[U8],
 	wb: WriteBuffer,
-	counters: ?^MonitorCounters
+	counters: ?^MonitorCounters,
 ) -> Bool {
 	match batch {
 		.Closed => false
@@ -268,7 +263,7 @@ pub fun RunPlainSession[T](
 	opts: ServerOptions,
 	protocol: Protocol[T],
 	plugins: List[Plugin[T]],
-	processor: MessageProcessor[T]
+	processor: MessageProcessor[T],
 ) {
 	let st = session.state
 	let wb = (*st).wb
@@ -304,14 +299,14 @@ pub fun RunPlainSession[T](
 				}
 			}
 		}
-		let shouldClose = (*st).hijackMu.With((slot) => {
+		let shouldClose = (*st).hijackMu.With { slot =>
 			if (*slot).claimed {
 				false
 			} else {
 				(*slot).terminated = true
 				true
 			}
-		})
+		}
 		if shouldClose {
 			wtcp.Close()
 		}
@@ -393,20 +388,20 @@ pub fun RunPlainSession[T](
 		}
 	}
 
-	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With((slot) => {
+	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With { slot =>
 		let c = (*slot).claimed
 		let h = (*slot).handedOff
 		if !c {
 			(*slot).terminated = true
 		}
 		.(c, h)
-	})
+	}
 
 	if alreadyHandedOff {
 		_ = writerHandle.Join()
-		(*st).hijackMu.With((slot) => {
+		(*st).hijackMu.With { slot =>
 			(*slot).terminated = true
-		})
+		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
 	}
@@ -418,10 +413,10 @@ pub fun RunPlainSession[T](
 			.Some(ok) => ok
 			.None => false
 		}
-		(*st).hijackMu.With((slot) => {
+		(*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
-		})
+		}
 		if writeOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			rtcp.SetReadTimeout(time.Duration.Zero())
@@ -445,11 +440,11 @@ pub fun RunPlainSession[T](
 /// Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
 pub fun RunTlsSession[T](
 	session: Session,
-	stream: tls.TlsStream,
+	stream: tls.Stream,
 	opts: ServerOptions,
 	protocol: Protocol[T],
 	plugins: List[Plugin[T]],
-	processor: MessageProcessor[T]
+	processor: MessageProcessor[T],
 ) {
 	let st = session.state
 	let tsBox = box stream
@@ -553,19 +548,19 @@ pub fun RunTlsSession[T](
 		}
 	}
 
-	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With((slot) => {
+	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With { slot =>
 		let c = (*slot).claimed
 		let h = (*slot).handedOff
 		if !c {
 			(*slot).terminated = true
 		}
 		.(c, h)
-	})
+	}
 
 	if alreadyHandedOff {
-		(*st).hijackMu.With((slot) => {
+		(*st).hijackMu.With { slot =>
 			(*slot).terminated = true
-		})
+		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
 	}
@@ -587,10 +582,10 @@ pub fun RunTlsSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With((slot) => {
+		(*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
-		})
+		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			(*tsBox).SetReadTimeout(time.Duration.Zero())
@@ -630,7 +625,7 @@ pub fun RunCustomSession[T](
 	opts: ServerOptions,
 	protocol: Protocol[T],
 	plugins: List[Plugin[T]],
-	processor: MessageProcessor[T]
+	processor: MessageProcessor[T],
 ) {
 	let st = session.state
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
@@ -738,19 +733,19 @@ pub fun RunCustomSession[T](
 		}
 	}
 
-	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With((slot) => {
+	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With { slot =>
 		let c = (*slot).claimed
 		let h = (*slot).handedOff
 		if !c {
 			(*slot).terminated = true
 		}
 		.(c, h)
-	})
+	}
 
 	if alreadyHandedOff {
-		(*st).hijackMu.With((slot) => {
+		(*st).hijackMu.With { slot =>
 			(*slot).terminated = true
-		})
+		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
 	}
@@ -772,10 +767,10 @@ pub fun RunCustomSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With((slot) => {
+		(*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
-		})
+		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			setTimeout(0)

@@ -56,12 +56,12 @@ fun TestSharedBytesBroadcast100Conns(t: ^testing.Test) {
 	for ci < nClients {
 		let ch = Channel[String].New(1)
 		gotChs.Push(ch)
-		let cProc = MessageProcessor[List[U8]].FromHandler((_s, msg) => {
+		let cProc = MessageProcessor[List[U8]].FromHandler { _s, msg =>
 			_ = ch.TrySend(String.FromBytes(msg.AsSlice()))
-		})
+		}
 		var c = QuickClient[List[U8]].New(proto, cProc)
 		let _sess = t.AssertOk(c.Connect(addr))
-		clientHandles.With((xs) => { (*xs).Push(c) })
+		clientHandles.With { xs => (*xs).Push(c) }
 		ci += 1
 	}
 
@@ -110,14 +110,14 @@ fun TestSharedBytesBroadcast100Conns(t: ^testing.Test) {
 fun TestWriteOwnedSharedCoalesceAndFlush(t: ^testing.Test) {
 	let proto = LengthFieldProtocol(4, false, 1024)
 	let rxCh = Channel[String].New(64)
-	let srvProc = MessageProcessor[List[U8]].FromHandler((_s, msg) => {
+	let srvProc = MessageProcessor[List[U8]].FromHandler { _s, msg =>
 		_ = rxCh.TrySend(String.FromBytes(msg.AsSlice()))
-	})
+	}
 	var server = QuickServer[List[U8]].New(proto, srvProc)
 	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
 	_ = t.AssertOk(server.Start())
 
-	var client = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler((_s, _m) => {}))
+	var client = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler { _s, _m => })
 	let sess = t.AssertOk(client.Connect("127.0.0.1:" + server.Port().ToString()))
 
 	var i: I64 = 0
@@ -153,12 +153,12 @@ fun TestWriteOwnedSharedCoalesceAndFlush(t: ^testing.Test) {
 @Test
 fun TestGracefulFlushAndBlockingServe(t: ^testing.Test) {
 	let proto = LengthFieldProtocol(4, false, 1024)
-	let srvProc = MessageProcessor[List[U8]].FromHandler((s, msg) => {
+	let srvProc = MessageProcessor[List[U8]].FromHandler { s, msg =>
 		var reply = EncodeFrame(proto, msg.AsSlice())
 		_ = s.WriteOwned(var reply)
 		_ = s.Flush(3_000)
 		s.Close(false)
-	})
+	}
 	var server = QuickServer[List[U8]].New(proto, srvProc)
 	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
 	let port = server.Port()
@@ -176,9 +176,9 @@ fun TestGracefulFlushAndBlockingServe(t: ^testing.Test) {
 	time.SleepMillis(20)
 
 	let gotCh = Channel[String].New(1)
-	var client = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler((_s, msg) => {
+	var client = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler { _s, msg =>
 		_ = gotCh.TrySend(String.FromBytes(msg.AsSlice()))
-	}))
+	})
 	let sess = t.AssertOk(client.Connect("127.0.0.1:" + port.ToString()))
 	var req = EncodeFrame(proto, b"FINAL-GOODBYE")
 	_ = t.AssertOk(sess.WriteOwned(var req))

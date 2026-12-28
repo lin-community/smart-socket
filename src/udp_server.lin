@@ -237,14 +237,14 @@ def[T] UdpServer[T] {
 			ch.Close()
 			wi += 1
 		}
-		let active = (*rt).sessions.With((m) => {
+		let active = (*rt).sessions.With { m =>
 			let out = List[UdpSession].New()
 			for _, s in *m {
 				out.Push(s)
 			}
 			(*m).Clear()
 			out
-		})
+		}
 		var si: I64 = 0
 		for si < active.Len() {
 			let s = active[si]
@@ -297,13 +297,13 @@ def[T] UdpServer[T] {
 			.Some(r) => r
 			.None => return 0
 		}
-		let targets = (*rt).sessions.With((m) => {
+		let targets = (*rt).sessions.With { m =>
 			let out = List[UdpSession].New()
 			for _, s in *m {
 				out.Push(s)
 			}
 			out
-		})
+		}
 		var sent: I64 = 0
 		var i: I64 = 0
 		for i < targets.Len() {
@@ -324,7 +324,7 @@ def[T] UdpServer[T] {
 
 fun RemoveUdpSessionFromRuntime[T](rt: ^UdpServerRuntime[T], s: UdpSession) {
 	let key = s.RemoteAddrStr()
-	let removed = (*rt).sessions.With((m) => {
+	let removed = (*rt).sessions.With { m =>
 		match (*m).Get(key) {
 			.Some(cur) => if cur.Id() == s.Id() {
 				_ = (*m).Delete(key)
@@ -334,7 +334,7 @@ fun RemoveUdpSessionFromRuntime[T](rt: ^UdpServerRuntime[T], s: UdpSession) {
 			}
 			.None => false
 		}
-	})
+	}
 	if removed {
 		_ = (*rt).activeCount.FetchSub(1)
 		_ = (*(*rt).counters).activeSessions.FetchSub(1)
@@ -386,7 +386,7 @@ fun RunUdpSweeper[T](rt: ^UdpServerRuntime[T]) {
 			break
 		}
 		let now = NowMs()
-		let expired = (*rt).sessions.With((m) => {
+		let expired = (*rt).sessions.With { m =>
 			let out = List[UdpSession].New()
 			for _, s in *m {
 				if now - s.LastActiveMs() >= ttl {
@@ -394,7 +394,7 @@ fun RunUdpSweeper[T](rt: ^UdpServerRuntime[T]) {
 				}
 			}
 			out
-		})
+		}
 		var i: I64 = 0
 		for i < expired.Len() {
 			let s = expired[i]
@@ -451,7 +451,7 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 
 		let remoteKey = meta.from.ToString()
 		let now = NowMs()
-		let .(sessOpt, isNew) = (*rt).sessions.With((m) => {
+		let .(sessOpt, isNew) = (*rt).sessions.With { m =>
 			match (*m).Get(remoteKey) {
 				.Some(existing) => {
 					(*existing.state).lastActiveMs.Store(now)
@@ -482,7 +482,7 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 					.(out, true)
 				}
 			}
-		})
+		}
 		let sess = match sessOpt {
 			.Some(s) => s
 			.None => {
@@ -503,7 +503,7 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 					_ = (*(*rt).counters).totalRejected.FetchAdd(1)
 					if isNew {
 						if (*sess.state).closed.CompareExchange(false, true) {
-							let removed = (*rt).sessions.With((m) => (*m).Delete(remoteKey))
+							let removed = (*rt).sessions.With(m => (*m).Delete(remoteKey))
 							if removed {
 								_ = (*rt).activeCount.FetchSub(1)
 								_ = (*(*rt).counters).activeSessions.FetchSub(1)
@@ -558,7 +558,7 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 					_ = (*(*rt).counters).totalRejected.FetchAdd(1)
 					if isNew {
 						if (*sess.state).closed.CompareExchange(false, true) {
-							let removed = (*rt).sessions.With((m) => (*m).Delete(remoteKey))
+							let removed = (*rt).sessions.With(m => (*m).Delete(remoteKey))
 							if removed {
 								_ = (*rt).activeCount.FetchSub(1)
 								_ = (*(*rt).counters).activeSessions.FetchSub(1)

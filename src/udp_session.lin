@@ -116,7 +116,7 @@ def UdpSession {
 			copy.AppendSlice(data)
 		}
 		let remote = (*self.state).remote
-		let res = (*self.state).sendMu.With((sock) => { (*sock).SendTo(copy.AsSlice(), remote) })
+		let res = (*self.state).sendMu.With { sock => (*sock).SendTo(copy.AsSlice(), remote) }
 		match res {
 			.Ok(n) => {
 				_ = (*(*self.state).counters).messagesOut.FetchAdd(1)
@@ -136,7 +136,7 @@ def UdpSession {
 			return .Err(SocketError.New(.Closed, "udp session is closed"))
 		}
 		let remote = (*self.state).remote
-		let res = (*self.state).sendMu.With((sock) => { (*sock).SendTo(shared.AsSlice(), remote) })
+		let res = (*self.state).sendMu.With { sock => (*sock).SendTo(shared.AsSlice(), remote) }
 		match res {
 			.Ok(n) => {
 				_ = (*(*self.state).counters).messagesOut.FetchAdd(1)
@@ -152,7 +152,7 @@ def UdpSession {
 
 	/// Stores a string attachment on this session (lazily allocates the backing map).
 	pub fun SetAttachment(self, key: String, value: String) {
-		(*self.state).attachments.With((opt) => {
+		(*self.state).attachments.With { opt =>
 			match *opt {
 				.Some(m) => {
 					m.Set(key, value)
@@ -163,17 +163,17 @@ def UdpSession {
 					*opt = .Some(m)
 				}
 			}
-		})
+		}
 	}
 
 	/// Looks up a previously stored session attachment without allocating if unset.
 	pub fun Attachment(self, key: String) -> ?String {
-		(*self.state).attachments.With((opt) => {
+		(*self.state).attachments.With { opt =>
 			match *opt {
 				.Some(m) => m.Get(key)
 				.None => .None
 			}
-		})
+		}
 	}
 
 	/// Closes this virtual session idempotently, removing it from the table and firing `OnClose`.
