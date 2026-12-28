@@ -1,0 +1,621 @@
+//! Tests for `Session.Hijack`, `HijackedConn`, `Session.IsHijacked`, and `StateEvent.SessionHijacked`
+//! across Plain TCP, `std.tls` TLS 1.3, and pluggable `CustomTransport`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.crypto
+import std.net
+import std.testing
+import std.time
+import std.tls
+
+fun ReadExactTcp(var stream: net.TcpStream, want: I64) -> List[U8] ! SocketError {
+	let out = List[U8].WithCapacity(want)
+	for out.Len() < want {
+		match stream.Read(out, want - out.Len()) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(SocketError.New(.Closed, "unexpected tcp eof"))
+				}
+			}
+			.Err(e) => return .Err(SocketError.New(.Io, e.message))
+		}
+	}
+	.Ok(out)
+}
+
+fun ReadExactTls(var stream: tls.TlsStream, want: I64) -> List[U8] ! SocketError {
+	let out = List[U8].WithCapacity(want)
+	for out.Len() < want {
+		match stream.Read(out, want - out.Len()) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(SocketError.New(.Closed, "unexpected tls eof"))
+				}
+			}
+			.Err(e) => return .Err(SocketError.New(.Tls, e.message))
+		}
+	}
+	.Ok(out)
+}
+
+fun ReadExactCustom(ct: CustomTransport, want: I64) -> List[U8] ! SocketError {
+	let readInto = ct.readInto
+	let out = List[U8].WithCapacity(want)
+	for out.Len() < want {
+		let n = try readInto(out, want - out.Len())
+		if n == 0 {
+			return .Err(SocketError.New(.Closed, "unexpected custom eof"))
+		}
+	}
+	.Ok(out)
+}
+
+fun WriteAllRawTcp(var stream: net.TcpStream, data: Slice[U8]) -> Unit ! SocketError {
+	var off: I64 = 0
+	for off < data.Len() {
+		match stream.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(SocketError.New(.Io, "zero tcp write"))
+				}
+				off += n
+			}
+			.Err(e) => return .Err(SocketError.New(.Io, e.message))
+		}
+	}
+	.Ok(.())
+}
+
+fun WriteAllRawTls(var stream: tls.TlsStream, data: Slice[U8]) -> Unit ! SocketError {
+	var off: I64 = 0
+	for off < data.Len() {
+		match stream.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(SocketError.New(.Tls, "zero tls write"))
+				}
+				off += n
+			}
+			.Err(e) => return .Err(SocketError.New(.Tls, e.message))
+		}
+	}
+	.Ok(.())
+}
+
+fun AssertBytesEqual(t: ^testing.Test, got: Slice[U8], want: Slice[U8]) {
+	t.Equal(got.Len(), want.Len())
+	if got.Len() != want.Len() {
+		return
+	}
+	var i: I64 = 0
+	for i < got.Len() {
+		if got[i] != want[i] {
+			t.Fail("byte mismatch at offset " + i.ToString())
+			return
+		}
+		i += 1
+	}
+}
+
+// Plain TCP hijack inside MessageProcessor.process:
+// - sticky packet: "AUTH-PLAIN\n" + binary non-UTF8 trailing business bytes
+// - queued WriteBuffer response drains before handoff
+// - StateEvent.SessionHijacked fires (and SessionClosed does NOT)
+// - server.Shutdown() does NOT close hijacked TCP socket
+// - bidirectional raw TCP I/O succeeds after hijack & after server shutdown
+@Test
+fun TestHijackPlainStickyPacketAndRawBidirectional(t: ^testing.Test) {
+	let proto = LineProtocol(256)
+	let hub = SessionHub.New()
+	let mon = MonitorPlugin[String].New()
+	let hijackedCh = Channel[HijackedConn].New(1)
+	let hijackedEvCh = Channel[Bool].New(1)
+	let closedEvCount = box atomic.I64.New(0)
+	let doubleHijackErr = Channel[SocketErrorKind].New(1)
+	let postWriteErr = Channel[SocketErrorKind].New(1)
+
+	let srvProc = MessageProcessor[String]{
+		process: (s, line) => {
+			if line == "AUTH-PLAIN" {
+				// Queue a response before hijack: must drain to wire prior to handoff.
+				_ = s.Write(b"ACK-PLAIN\n")
+				var sess = s
+				match sess.Hijack() {
+					.Ok(conn) => {
+						t.Assert(sess.IsHijacked())
+						t.Assert(!sess.IsClosed())
+						// Double-hijack must fail cleanly.
+						match sess.Hijack() {
+							.Err(e) => {
+								_ = doubleHijackErr.TrySend(e.kind)
+							}
+							.Ok(_) => t.Fail("expected double hijack to fail")
+						}
+						// Writing to a hijacked session must fail cleanly.
+						match sess.Write(b"NOPE\n") {
+							.Err(e) => {
+								_ = postWriteErr.TrySend(e.kind)
+							}
+							.Ok(_) => t.Fail("expected post-hijack Write to fail")
+						}
+						_ = hijackedCh.TrySend(conn)
+					}
+					.Err(e) => t.Fail("plain hijack failed: " + e.ToString())
+				}
+			}
+		}
+		onStateEvent: (s, ev) => match ev {
+			.NewSession => hub.Join("pre-auth", s)
+			.SessionHijacked => {
+				_ = hijackedEvCh.TrySend(true)
+			}
+			.SessionClosed => {
+				_ = (*closedEvCount).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}
+
+	var server = QuickServer[String].New(proto, srvProc).WithHub(hub).WithMonitor(mon)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	var cli = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))))
+
+	// Send handshake line + binary non-UTF8 business tail in a SINGLE write (sticky packet).
+	let tailExpected = List[U8].New()
+	tailExpected.Push(0x00u8)
+	tailExpected.Push(0xFFu8)
+	tailExpected.Push(0xFEu8)
+	tailExpected.Push(0x01u8)
+	tailExpected.AppendSlice(b"RAW-PLAIN-TAIL-12345")
+
+	let sticky = List[U8].WithCapacity(16 + tailExpected.Len())
+	sticky.AppendSlice(b"AUTH-PLAIN\n")
+	sticky.AppendSlice(tailExpected.AsSlice())
+	_ = t.AssertOk(WriteAllRawTcp(var cli, sticky.AsSlice()))
+
+	// Client must receive the queued "ACK-PLAIN\n" drained by WriteBuffer before hijack.
+	let ack = t.AssertOk(ReadExactTcp(var cli, 10))
+	t.Equal(String.FromBytes(ack.AsSlice()), "ACK-PLAIN\n")
+
+	let conn = match hijackedCh.RecvTimeoutMs(3_000) {
+		.Ok(c) => c
+		_ => {
+			t.Fail("did not receive hijacked plain connection")
+			cli.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	match hijackedEvCh.RecvTimeoutMs(2_000) {
+		.Ok(_) => {}
+		_ => t.Fail("expected StateEvent.SessionHijacked")
+	}
+	match doubleHijackErr.RecvTimeoutMs(1_000) {
+		.Ok(k) => t.Equal(k, .Closed)
+		_ => t.Fail("expected double-hijack Closed error")
+	}
+	match postWriteErr.RecvTimeoutMs(1_000) {
+		.Ok(k) => t.Equal(k, .Closed)
+		_ => t.Fail("expected post-hijack Write Closed error")
+	}
+
+	// Shut down QuickServer BEFORE using the hijacked socket to prove the underlying socket is NOT closed.
+	server.Shutdown()
+	t.Equal((*closedEvCount).Load(), 0)
+	t.Equal(mon.Snapshot().activeSessions, 0)
+	t.Equal(hub.GroupLen("pre-auth"), 0)
+
+	match conn {
+		.Plain(rawTcp, tail) => {
+			AssertBytesEqual(t, tail.AsSlice(), tailExpected.AsSlice())
+			var srvRaw = rawTcp
+			// Post-hijack raw bidirectional communication (server -> client, then client -> server).
+			_ = t.AssertOk(WriteAllRawTcp(var srvRaw, b"SRV-RAW-PONG-1"))
+			let cliGot = t.AssertOk(ReadExactTcp(var cli, 14))
+			t.Equal(String.FromBytes(cliGot.AsSlice()), "SRV-RAW-PONG-1")
+
+			_ = t.AssertOk(WriteAllRawTcp(var cli, b"CLI-RAW-PING-2"))
+			let srvGot = t.AssertOk(ReadExactTcp(var srvRaw, 14))
+			t.Equal(String.FromBytes(srvGot.AsSlice()), "CLI-RAW-PING-2")
+
+			srvRaw.Close()
+		}
+		_ => t.Fail("expected HijackedConn.Plain")
+	}
+	cli.Close()
+}
+
+// External-coroutine hijack (server PauseRead + external hijack, and client idle hijack via QuickClient).
+@Test
+fun TestHijackPlainExternalCoroutineAndIdleClient(t: ^testing.Test) {
+	let proto = LineProtocol(256)
+	let pendingSess = Channel[Session].New(1)
+	let srvProc = MessageProcessor[String]{
+		process: (s, line) => {
+			if line == "HANDOFF" {
+				// Pause decoding so sticky tail bytes stay untouched until external coroutine hijacks.
+				s.PauseRead()
+				_ = pendingSess.TrySend(s)
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+	var server = QuickServer[String].New(proto, srvProc)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	let cliAckCh = Channel[String].New(1)
+	let cliProc = MessageProcessor[String].FromHandler((_s, line) => {
+		_ = cliAckCh.TrySend(line)
+	})
+	var client = QuickClient[String].New(proto, cliProc)
+	var cliSess = t.AssertOk(client.Connect("127.0.0.1:" + server.Port().ToString()))
+
+	// Send "HANDOFF\n" + raw tail bytes in a single write.
+	_ = t.AssertOk(cliSess.WriteFlush(b"HANDOFF\nEXT-TAIL-99"))
+
+	var srvSess = match pendingSess.RecvTimeoutMs(3_000) {
+		.Ok(s) => s
+		_ => {
+			t.Fail("server did not receive HANDOFF session")
+			client.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	// Server external coroutine queues a line and hijacks outside MessageProcessor.process.
+	_ = t.AssertOk(srvSess.Write(b"GO-RAW\n"))
+	let srvConn = t.AssertOk(srvSess.Hijack())
+
+	// Client receives "GO-RAW" line, then hijacks from its external main coroutine while idle!
+	match cliAckCh.RecvTimeoutMs(3_000) {
+		.Ok(line) => t.Equal(line, "GO-RAW")
+		_ => t.Fail("client missed GO-RAW ack")
+	}
+	let cliConn = t.AssertOk(cliSess.Hijack())
+	t.Assert(cliSess.IsHijacked())
+
+	// Closing both QuickClient and QuickServer must NOT close either hijacked TCP stream.
+	client.Close()
+	server.Shutdown()
+
+	match srvConn {
+		.Plain(st, tail) => match cliConn {
+			.Plain(ct, cliTail) => {
+				t.Equal(String.FromBytes(tail.AsSlice()), "EXT-TAIL-99")
+				t.Equal(cliTail.Len(), 0)
+				var sTcp = st
+				var cTcp = ct
+				_ = t.AssertOk(WriteAllRawTcp(var cTcp, b"CLIENT-AFTER-HIJACK"))
+				let sGot = t.AssertOk(ReadExactTcp(var sTcp, 19))
+				t.Equal(String.FromBytes(sGot.AsSlice()), "CLIENT-AFTER-HIJACK")
+
+				_ = t.AssertOk(WriteAllRawTcp(var sTcp, b"SERVER-AFTER-HIJACK"))
+				let cGot = t.AssertOk(ReadExactTcp(var cTcp, 19))
+				t.Equal(String.FromBytes(cGot.AsSlice()), "SERVER-AFTER-HIJACK")
+
+				cTcp.Close()
+				sTcp.Close()
+			}
+			_ => t.Fail("expected client HijackedConn.Plain")
+		}
+
+		_ => t.Fail("expected server HijackedConn.Plain")
+	}
+}
+
+// std.tls TLS 1.3 hijack (server in-callback with sticky packet + client external hijack):
+// verifies 100% tail-byte preservation, WriteBuffer drain, cipher sequence continuity,
+// and underlying TlsStream remaining open after server.Shutdown().
+@Test
+fun TestHijackTlsStickyPacketAndRawBidirectional(t: ^testing.Test) {
+	var seed: Array[U8, 32] = Array.Zero()
+	seed[0] = 0x31u8
+	seed[1] = 0x42u8
+	seed[31] = 0x77u8
+	let certDer = BuildSelfSignedEd25519CertDer(seed)
+	let cert = t.AssertOk(crypto.X509Cert.ParseDer(certDer.AsSlice()))
+	let srvTlsCfg = tls.TlsServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
+	let cliTlsCfg = tls.TlsConfig{
+		serverName: "localhost"
+		alpn: []
+		customRoots: [cert]
+		insecureSkipVerify: false
+	}
+
+	let proto = LineProtocol(256)
+	let hijackedCh = Channel[HijackedConn].New(1)
+	let hijackedEvCh = Channel[Bool].New(1)
+	let closedEvCount = box atomic.I64.New(0)
+
+	let srvProc = MessageProcessor[String]{
+		process: (s, line) => {
+			if line == "AUTH-TLS" {
+				_ = s.Write(b"ACK-TLS\n")
+				var sess = s
+				match sess.Hijack() {
+					.Ok(conn) => {
+						_ = hijackedCh.TrySend(conn)
+					}
+					.Err(e) => t.Fail("tls hijack failed: " + e.ToString())
+				}
+			}
+		}
+		onStateEvent: (_s, ev) => match ev {
+			.SessionHijacked => {
+				_ = hijackedEvCh.TrySend(true)
+			}
+			.SessionClosed => {
+				_ = (*closedEvCount).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}
+
+	var server = QuickServer[String].New(proto, srvProc).WithTls(srvTlsCfg)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+	let addr = "127.0.0.1:" + server.Port().ToString()
+
+	let cliAckCh = Channel[String].New(1)
+	let cliProc = MessageProcessor[String].FromHandler((_s, line) => {
+		_ = cliAckCh.TrySend(line)
+	})
+	var client = QuickClient[String].New(proto, cliProc).WithTls(cliTlsCfg)
+	var cliSess = t.AssertOk(client.Connect(addr))
+	t.Assert(cliSess.IsTls())
+
+	// Single TLS write carrying handshake line + binary non-UTF8 business tail.
+	let tailExpected = List[U8].New()
+	tailExpected.Push(0xDEu8)
+	tailExpected.Push(0xADu8)
+	tailExpected.Push(0xBEu8)
+	tailExpected.Push(0xEFu8)
+	tailExpected.AppendSlice(b"TLS-TAIL-PAYLOAD-777")
+
+	let sticky = List[U8].WithCapacity(16 + tailExpected.Len())
+	sticky.AppendSlice(b"AUTH-TLS\n")
+	sticky.AppendSlice(tailExpected.AsSlice())
+	_ = t.AssertOk(cliSess.WriteFlush(sticky.AsSlice()))
+
+	// Wait for server's drained "ACK-TLS\n" to arrive on client, then hijack client externally.
+	match cliAckCh.RecvTimeoutMs(4_000) {
+		.Ok(line) => t.Equal(line, "ACK-TLS")
+		_ => t.Fail("client missed ACK-TLS")
+	}
+	let cliConn = t.AssertOk(cliSess.Hijack())
+
+	let srvConn = match hijackedCh.RecvTimeoutMs(4_000) {
+		.Ok(c) => c
+		_ => {
+			t.Fail("did not receive hijacked tls connection")
+			client.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	match hijackedEvCh.RecvTimeoutMs(2_000) {
+		.Ok(_) => {}
+		_ => t.Fail("expected TLS StateEvent.SessionHijacked")
+	}
+
+	client.Close()
+	server.Shutdown()
+	t.Equal((*closedEvCount).Load(), 0)
+
+	match srvConn {
+		.Tls(sTls, tail) => match cliConn {
+			.Tls(cTls, cTail) => {
+				AssertBytesEqual(t, tail.AsSlice(), tailExpected.AsSlice())
+				t.Equal(cTail.Len(), 0)
+				var srvStream = sTls
+				var cliStream = cTls
+
+				// Exchange multiple encrypted TLS records in both directions after hijack & shutdown.
+				_ = t.AssertOk(WriteAllRawTls(var srvStream, b"TLS-RAW-1"))
+				let got1 = t.AssertOk(ReadExactTls(var cliStream, 9))
+				t.Equal(String.FromBytes(got1.AsSlice()), "TLS-RAW-1")
+
+				_ = t.AssertOk(WriteAllRawTls(var cliStream, b"TLS-RAW-2-BIDIR"))
+				let got2 = t.AssertOk(ReadExactTls(var srvStream, 15))
+				t.Equal(String.FromBytes(got2.AsSlice()), "TLS-RAW-2-BIDIR")
+
+				_ = t.AssertOk(WriteAllRawTls(var srvStream, b"TLS-RAW-3-OK"))
+				let got3 = t.AssertOk(ReadExactTls(var cliStream, 12))
+				t.Equal(String.FromBytes(got3.AsSlice()), "TLS-RAW-3-OK")
+
+				cliStream.Close()
+				srvStream.Close()
+			}
+			_ => t.Fail("expected client HijackedConn.Tls")
+		}
+
+		_ => t.Fail("expected server HijackedConn.Tls")
+	}
+}
+
+// CustomTransport hijack with sticky packet:
+// verifies 100% tail-byte preservation, WriteBuffer drain, close() NOT called by RunCustomSession
+// or server.Shutdown(), and bidirectional CustomTransport I/O after hijack.
+@Test
+fun TestHijackCustomTransportStickyPacketAndRawBidirectional(t: ^testing.Test) {
+	let proto = LineProtocol(256)
+	let key: U8 = 0x5Au8
+	let closeCalled = box atomic.Bool.New(false)
+	let hijackedCh = Channel[HijackedConn].New(1)
+	let hijackedEvCh = Channel[Bool].New(1)
+	let closedEvCount = box atomic.I64.New(0)
+
+	let srvProc = MessageProcessor[String]{
+		process: (s, line) => {
+			if line == "AUTH-CUSTOM" {
+				_ = s.Write(b"ACK-CUSTOM\n")
+				var sess = s
+				match sess.Hijack() {
+					.Ok(conn) => {
+						_ = hijackedCh.TrySend(conn)
+					}
+					.Err(e) => t.Fail("custom hijack failed: " + e.ToString())
+				}
+			}
+		}
+		onStateEvent: (_s, ev) => match ev {
+			.SessionHijacked => {
+				_ = hijackedEvCh.TrySend(true)
+			}
+			.SessionClosed => {
+				_ = (*closedEvCount).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}
+
+	var server = QuickServer[String].New(proto, srvProc).WithTransportAdapter((tcp) => {
+		let st = box tcp
+		.Ok(CustomTransport{
+			readInto: (buf, maxChunk) => {
+				let tmp = List[U8].WithCapacity(maxChunk)
+				match (*st).Read(tmp, maxChunk) {
+					.Ok(n) => {
+						var i: I64 = 0
+						for i < n {
+							buf.Push(tmp[i] ^ key)
+							i += 1
+						}
+						.Ok(n)
+					}
+					.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(SocketError.New(.Io, e.message))
+					}
+				}
+			}
+			writeAll: (data) => {
+				let enc = XorBytes(data, key)
+				WriteAllRawTcp(var *st, enc.AsSlice())
+			}
+			setReadTimeoutMs: (ms) => { (*st).SetReadTimeout(time.Duration.FromMillis(ms)) }
+			close: () => {
+				(*closeCalled).Store(true)
+				(*st).Close()
+			}
+		})
+	})
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	var cli = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))))
+
+	// Send XOR-encoded "AUTH-CUSTOM\n" + binary tail in a single TCP write.
+	let tailExpected = List[U8].New()
+	tailExpected.Push(0x00u8)
+	tailExpected.Push(0x11u8)
+	tailExpected.Push(0x22u8)
+	tailExpected.Push(0xFFu8)
+	tailExpected.AppendSlice(b"CUSTOM-TAIL-OK")
+
+	let plainSticky = List[U8].WithCapacity(16 + tailExpected.Len())
+	plainSticky.AppendSlice(b"AUTH-CUSTOM\n")
+	plainSticky.AppendSlice(tailExpected.AsSlice())
+	let encSticky = XorBytes(plainSticky.AsSlice(), key)
+	_ = t.AssertOk(WriteAllRawTcp(var cli, encSticky.AsSlice()))
+
+	// Verify queued "ACK-CUSTOM\n" drained before handoff.
+	let ackEnc = t.AssertOk(ReadExactTcp(var cli, 11))
+	let ackPlain = XorBytes(ackEnc.AsSlice(), key)
+	t.Equal(String.FromBytes(ackPlain.AsSlice()), "ACK-CUSTOM\n")
+
+	let conn = match hijackedCh.RecvTimeoutMs(3_000) {
+		.Ok(c) => c
+		_ => {
+			t.Fail("did not receive hijacked custom transport")
+			cli.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	match hijackedEvCh.RecvTimeoutMs(2_000) {
+		.Ok(_) => {}
+		_ => t.Fail("expected Custom StateEvent.SessionHijacked")
+	}
+
+	server.Shutdown()
+	t.Equal((*closedEvCount).Load(), 0)
+	// Critical check: CustomTransport.close must NOT have been called!
+	t.Assert(!(*closeCalled).Load(), "CustomTransport.close was called during hijack or shutdown")
+
+	match conn {
+		.Custom(ct, tail) => {
+			AssertBytesEqual(t, tail.AsSlice(), tailExpected.AsSlice())
+			let writeAll = ct.writeAll
+			let closeFn = ct.close
+
+			// Post-hijack raw bidirectional I/O via hijacked CustomTransport.
+			_ = t.AssertOk(writeAll(b"CUSTOM-SRV-DATA"))
+			let cliGotEnc = t.AssertOk(ReadExactTcp(var cli, 15))
+			t.Equal(String.FromBytes(XorBytes(cliGotEnc.AsSlice(), key).AsSlice()), "CUSTOM-SRV-DATA")
+
+			let cliMsgEnc = XorBytes(b"CUSTOM-CLI-DATA", key)
+			_ = t.AssertOk(WriteAllRawTcp(var cli, cliMsgEnc.AsSlice()))
+			let srvGot = t.AssertOk(ReadExactCustom(ct, 15))
+			t.Equal(String.FromBytes(srvGot.AsSlice()), "CUSTOM-CLI-DATA")
+
+			closeFn()
+			t.Assert((*closeCalled).Load())
+		}
+		_ => t.Fail("expected HijackedConn.Custom")
+	}
+	cli.Close()
+}
+
+// Guard tests: unattached session hijack, hijack-after-close (immediate & graceful), no deadlocks.
+@Test
+fun TestHijackGuardsUnattachedAndAfterClose(t: ^testing.Test) {
+	let opts = ServerOptions{}
+
+	// 1. Unattached session (not passed to Run*Session) must fail fast without hanging.
+	var unattached = Session.New(100, "127.0.0.1:1000", false, opts, .None, .None)
+	match unattached.Hijack() {
+		.Err(e) => t.Equal(e.kind, .Closed)
+		.Ok(_) => t.Fail("expected unattached hijack to fail")
+	}
+	t.Assert(!unattached.IsHijacked())
+
+	// 2. Hijack after Close(true) must fail fast with .Closed.
+	var closedImm = Session.New(101, "127.0.0.1:1001", false, opts, .None, .None)
+	closedImm.Close(true)
+	match closedImm.Hijack() {
+		.Err(e) => t.Equal(e.kind, .Closed)
+		.Ok(_) => t.Fail("expected hijack after Close(true) to fail")
+	}
+
+	// 3. Hijack after Close(false) must fail fast with .Closed.
+	var closedGraceful = Session.New(102, "127.0.0.1:1002", false, opts, .None, .None)
+	closedGraceful.Close(false)
+	match closedGraceful.Hijack() {
+		.Err(e) => t.Equal(e.kind, .Closed)
+		.Ok(_) => t.Fail("expected hijack after Close(false) to fail")
+	}
+
+	// 4. Live session closed by Close(true) rejects subsequent Hijack().
+	let proto = LineProtocol(256)
+	let srvProc = MessageProcessor[String].FromHandler((_s, _m) => {})
+	var server = QuickServer[String].New(proto, srvProc)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	var client = QuickClient[String].New(proto, srvProc)
+	var sess = t.AssertOk(client.Connect("127.0.0.1:" + server.Port().ToString()))
+	client.Close()
+	match sess.Hijack() {
+		.Err(e) => t.Equal(e.kind, .Closed)
+		.Ok(_) => t.Fail("expected hijack after client.Close() to fail")
+	}
+	t.Assert(!sess.IsHijacked())
+	server.Shutdown()
+}

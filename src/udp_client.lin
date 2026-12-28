@@ -61,7 +61,11 @@ def[T] UdpClient[T] {
 
 	/// Receives up to `maxBytes` raw bytes as the next datagram.
 	pub fun RecvRaw(var self, maxBytes: I64) -> List[U8] ! SocketError {
-		let limit = if maxBytes <= 0 || maxBytes > 65_535 { 65_535 } else { maxBytes }
+		let limit = if maxBytes <= 0 || maxBytes > 65_535 {
+			65_535
+		} else {
+			maxBytes
+		}
 		self.recvScratch.Clear()
 		let n = match self.sock.Recv(self.recvScratch, limit) {
 			.Ok(got) => got

@@ -190,7 +190,11 @@ fun TestCustomTransportAdapterAndHandshakeFail(t: ^testing.Test) {
 						}
 						.Ok(n)
 					}
-					.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock { .Err(SocketError.New(.Timeout, e.message)) } else { .Err(SocketError.New(.Io, e.message)) }
+					.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(SocketError.New(.Io, e.message))
+					}
 				}
 			}
 			writeAll: (data) => {

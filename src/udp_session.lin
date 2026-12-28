@@ -10,7 +10,7 @@ pub fun Fnv1a64(text: String) -> U64 {
 	var h: U64 = 0xcbf29ce484222325u64
 	var i: I64 = 0
 	for i < bytes.Len() {
-		h = h ^ bytes[i] as U64
+		h = h ^ (bytes[i] as U64)
 		h = h * 0x100000001b3u64
 		i += 1
 	}
@@ -178,7 +178,9 @@ def UdpSession {
 
 	/// Closes this virtual session idempotently, removing it from the table and firing `OnClose`.
 	pub fun Close(self) {
-		if !(*self.state).closed.CompareExchange(false, true) { return }
+		if !(*self.state).closed.CompareExchange(false, true) {
+			return
+		}
 		let hook = (*self.state).onCloseHook
 		hook(self)
 	}

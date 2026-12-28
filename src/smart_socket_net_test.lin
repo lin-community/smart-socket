@@ -36,7 +36,7 @@ fun DerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
 		out.Push(n as U8)
 	} else {
 		out.Push(0x82u8)
-		out.Push((n >> 8 & 0xff) as U8)
+		out.Push(((n >> 8) & 0xff) as U8)
 		out.Push((n & 0xff) as U8)
 	}
 	out.AppendSlice(body)

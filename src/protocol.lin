@@ -28,30 +28,50 @@ pub fun IsValidUtf8Bytes(data: Slice[U8]) -> Bool {
 			continue
 		}
 		if b0 >= 0xC2 && b0 <= 0xDF {
-			if i + 1 >= n { return false }
+			if i + 1 >= n {
+				return false
+			}
 			let b1 = data[i + 1] as I64
-			if b1 & 0xC0 != 0x80 { return false }
+			if (b1 & 0xC0) != 0x80 {
+				return false
+			}
 			i += 2
 			continue
 		}
 		if b0 >= 0xE0 && b0 <= 0xEF {
-			if i + 2 >= n { return false }
+			if i + 2 >= n {
+				return false
+			}
 			let b1 = data[i + 1] as I64
 			let b2 = data[i + 2] as I64
-			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 { return false }
-			if b0 == 0xE0 && b1 < 0xA0 { return false }
-			if b0 == 0xED && b1 >= 0xA0 { return false }
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+				return false
+			}
+			if b0 == 0xE0 && b1 < 0xA0 {
+				return false
+			}
+			if b0 == 0xED && b1 >= 0xA0 {
+				return false
+			}
 			i += 3
 			continue
 		}
 		if b0 >= 0xF0 && b0 <= 0xF4 {
-			if i + 3 >= n { return false }
+			if i + 3 >= n {
+				return false
+			}
 			let b1 = data[i + 1] as I64
 			let b2 = data[i + 2] as I64
 			let b3 = data[i + 3] as I64
-			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return false }
-			if b0 == 0xF0 && b1 < 0x90 { return false }
-			if b0 == 0xF4 && b1 >= 0x90 { return false }
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+				return false
+			}
+			if b0 == 0xF0 && b1 < 0x90 {
+				return false
+			}
+			if b0 == 0xF4 && b1 >= 0x90 {
+				return false
+			}
 			i += 4
 			continue
 		}
@@ -65,7 +85,11 @@ pub fun IsValidUtf8Bytes(data: Slice[U8]) -> Bool {
 /// Validates `maxFrameBytes` before allocating any frame buffer.
 pub fun LengthFieldProtocol(headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64) -> Protocol[List[U8]] {
 	let validHeader = headerBytes == 2 || headerBytes == 4
-	let maxLen = if headerBytes == 2 && maxFrameBytes > 65_535 { 65_535 } else { maxFrameBytes }
+	let maxLen = if headerBytes == 2 && maxFrameBytes > 65_535 {
+		65_535
+	} else {
+		maxFrameBytes
+	}
 
 	Protocol[List[U8]]{
 		decode: (var buf) => {
@@ -92,19 +116,23 @@ pub fun LengthFieldProtocol(headerBytes: I64, includeHeaderLen: Bool, maxFrameBy
 			if bodyLen > maxLen {
 				return .Err(SocketError.New(.LimitExceeded, "payload exceeds maxFrameBytes"))
 			}
-			let wireLen = if includeHeaderLen { bodyLen + headerBytes } else { bodyLen }
+			let wireLen = if includeHeaderLen {
+				bodyLen + headerBytes
+			} else {
+				bodyLen
+			}
 			if headerBytes == 2 {
 				if wireLen > 65_535 {
 					return .Err(SocketError.New(.LimitExceeded, "2-byte length header overflow"))
 				}
 				out.Reserve(2 + bodyLen)
-				out.Push((wireLen >> 8 & 0xFF) as U8)
+				out.Push(((wireLen >> 8) & 0xFF) as U8)
 				out.Push((wireLen & 0xFF) as U8)
 			} else {
 				out.Reserve(4 + bodyLen)
-				out.Push((wireLen >> 24 & 0xFF) as U8)
-				out.Push((wireLen >> 16 & 0xFF) as U8)
-				out.Push((wireLen >> 8 & 0xFF) as U8)
+				out.Push(((wireLen >> 24) & 0xFF) as U8)
+				out.Push(((wireLen >> 16) & 0xFF) as U8)
+				out.Push(((wireLen >> 8) & 0xFF) as U8)
 				out.Push((wireLen & 0xFF) as U8)
 			}
 			if bodyLen > 0 {
@@ -132,7 +160,11 @@ pub fun DelimiterProtocol(delim: Slice[U8], maxFrameBytes: I64) -> Protocol[List
 				return .Err(SocketError.New(.InvalidConfig, "maxFrameBytes must be > 0"))
 			}
 			let dslice = delimOwned.AsSlice()
-			let posOpt = if dlen == 1 { buf.FindByte(dslice[0]) } else { buf.FindBytes(dslice) }
+			let posOpt = if dlen == 1 {
+				buf.FindByte(dslice[0])
+			} else {
+				buf.FindBytes(dslice)
+			}
 			match posOpt {
 				.Some(idx) => {
 					if idx > maxFrameBytes {
@@ -180,7 +212,9 @@ pub fun FixedLengthProtocol(frameLen: I64) -> Protocol[List[U8]] {
 			if frameLen <= 0 {
 				return .Err(SocketError.New(.InvalidConfig, "frameLen must be > 0"))
 			}
-			if buf.ReadableLen() < frameLen { return .Ok(.None) }
+			if buf.ReadableLen() < frameLen {
+				return .Ok(.None)
+			}
 			let out = List[U8].WithCapacity(frameLen)
 			out.AppendSlice(buf.ReadableSlice()[0..frameLen])
 			buf.Consume(frameLen)
@@ -191,7 +225,10 @@ pub fun FixedLengthProtocol(frameLen: I64) -> Protocol[List[U8]] {
 				return .Err(SocketError.New(.InvalidConfig, "frameLen must be > 0"))
 			}
 			if payload.Len() != frameLen {
-				return .Err(SocketError.New(.InvalidInput, "payload length " + payload.Len().ToString() + " != fixed frameLen " + frameLen.ToString()))
+				return .Err(SocketError.New(
+					.InvalidInput,
+					"payload length " + payload.Len().ToString() + " != fixed frameLen " + frameLen.ToString()
+				))
 			}
 			out.AppendSlice(payload.AsSlice())
 			.Ok(.())
@@ -257,7 +294,13 @@ pub fun LineProtocol(maxLineBytes: I64) -> Protocol[String] {
 ///
 /// Calls `onFrame` with a read-only slice view into `rb` for each complete frame before
 /// advancing the read cursor. Returns the number of frames decoded.
-pub fun DecodeLengthFramesZeroCopy(rb: ^ReadBuffer, headerBytes: I64, includeHeaderLen: Bool, maxFrameBytes: I64, onFrame: (Slice[U8]) -> Unit ! SocketError) -> I64 ! SocketError {
+pub fun DecodeLengthFramesZeroCopy(
+	rb: ^ReadBuffer,
+	headerBytes: I64,
+	includeHeaderLen: Bool,
+	maxFrameBytes: I64,
+	onFrame: (Slice[U8]) -> Unit ! SocketError
+) -> I64 ! SocketError {
 	var count: I64 = 0
 	for true {
 		let pairOpt = try (*rb).PeekLengthField(headerBytes, includeHeaderLen, maxFrameBytes)

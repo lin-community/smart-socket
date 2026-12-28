@@ -283,7 +283,9 @@ def[T] QuickServer[T] {
 			.Some(r) => r
 			.None => return
 		}
-		if !(*rt).running.CompareExchange(true, false) { return }
+		if !(*rt).running.CompareExchange(true, false) {
+			return
+		}
 		_ = (*rt).idleStop.TrySend(true)
 		match (*rt).listener {
 			.Some(l) => {
@@ -317,7 +319,9 @@ fun RunIdleScanner[T](rt: ^ServerRuntime[T], scanMs: I64) {
 			.Closed => break
 			.Empty => {}
 		}
-		if !(*rt).running.Load() { break }
+		if !(*rt).running.Load() {
+			break
+		}
 		let snapshot = (*rt).sessions.With((m) => {
 			let out = List[Session].New()
 			for _, s in *m {
@@ -346,7 +350,9 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 		let tcp = match listener.Accept() {
 			.Ok(s) => s
 			.Err(_) => {
-				if !(*rt).running.Load() { break }
+				if !(*rt).running.Load() {
+					break
+				}
 				continue
 			}
 		}
@@ -392,11 +398,19 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 			.Some(_) => true
 			.None => false
 		}
-		let isTls = hasCustom || (match (*rt).opts.tlsServer {
+		let isTls = hasCustom ||
+			(match (*rt).opts.tlsServer {
 			.Some(_) => true
 			.None => false
 		})
-		let session = Session.New(sid, remote, isTls, (*rt).opts, if isTls { .None } else { .Some(stream) }, .Some((*rt).counters))
+		let session = Session.New(
+			sid,
+			remote,
+			isTls,
+			(*rt).opts,
+			if isTls { .None } else { .Some(stream) },
+			.Some((*rt).counters)
+		)
 		(*rt).sessions.With((m) => { (*m).Set(sid, session) })
 
 		(*rt).wg.Add(1)

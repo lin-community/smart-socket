@@ -225,7 +225,9 @@ def[T] UdpServer[T] {
 			.Some(r) => r
 			.None => return
 		}
-		if !(*rt).running.CompareExchange(true, false) { return }
+		if !(*rt).running.CompareExchange(true, false) {
+			return
+		}
 		_ = (*rt).sweepStop.TrySend(true)
 		var rs = (*rt).recvSock
 		rs.Close()
@@ -380,7 +382,9 @@ fun RunUdpSweeper[T](rt: ^UdpServerRuntime[T]) {
 			.Closed => break
 			.Empty => {}
 		}
-		if !(*rt).running.Load() { break }
+		if !(*rt).running.Load() {
+			break
+		}
 		let now = NowMs()
 		let expired = (*rt).sessions.With((m) => {
 			let out = List[UdpSession].New()
@@ -428,15 +432,21 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 		let meta = match sock.RecvFrom(dgram, maxBytes) {
 			.Ok(m) => m
 			.Err(e) => {
-				if !(*rt).running.Load() { break }
-				if e.kind == .TimedOut || e.kind == .WouldBlock { continue }
+				if !(*rt).running.Load() {
+					break
+				}
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					continue
+				}
 				_ = (*(*rt).counters).totalErrors.FetchAdd(1)
 				let onErr = (*rt).onError
 				onErr(.None, SocketError.New(.Io, e.message))
 				continue
 			}
 		}
-		if meta.n <= 0 { continue }
+		if meta.n <= 0 {
+			continue
+		}
 		_ = (*(*rt).counters).bytesIn.FetchAdd(meta.n)
 
 		let remoteKey = meta.from.ToString()

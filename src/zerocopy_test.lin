@@ -9,7 +9,9 @@ import std.testing
 fun ScalarFindByte(data: Slice[U8], b: U8) -> ?I64 {
 	var i: I64 = 0
 	for i < data.Len() {
-		if data[i] == b { return .Some(i) }
+		if data[i] == b {
+			return .Some(i)
+		}
 		i += 1
 	}
 	.None
@@ -17,8 +19,12 @@ fun ScalarFindByte(data: Slice[U8], b: U8) -> ?I64 {
 
 fun ScalarFindBytes(data: Slice[U8], delim: Slice[U8]) -> ?I64 {
 	let dlen = delim.Len()
-	if dlen == 0 { return .Some(0) }
-	if data.Len() < dlen { return .None }
+	if dlen == 0 {
+		return .Some(0)
+	}
+	if data.Len() < dlen {
+		return .None
+	}
 	var i: I64 = 0
 	let limit = data.Len() - dlen
 	for i <= limit {
@@ -31,7 +37,9 @@ fun ScalarFindBytes(data: Slice[U8], delim: Slice[U8]) -> ?I64 {
 			}
 			j += 1
 		}
-		if ok { return .Some(i) }
+		if ok {
+			return .Some(i)
+		}
 		i += 1
 	}
 	.None

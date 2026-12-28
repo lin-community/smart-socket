@@ -176,7 +176,7 @@ def SessionHub {
 		var i: I64 = 0
 		for i < targets.Len() {
 			let s = targets[i]
-			if !s.IsClosed() {
+			if !s.IsClosed() && !s.IsHijacked() {
 				match s.Write(rawFrame) {
 					.Ok(_) => {
 						sent += 1
@@ -200,7 +200,7 @@ def SessionHub {
 		var i: I64 = 0
 		for i < targets.Len() {
 			let s = targets[i]
-			if !s.IsClosed() {
+			if !s.IsClosed() && !s.IsHijacked() {
 				match s.WriteShared(shared) {
 					.Ok(_) => {
 						sent += 1
@@ -220,7 +220,7 @@ def SessionHub {
 		var i: I64 = 0
 		for i < targets.Len() {
 			let s = targets[i]
-			if !s.IsClosed() {
+			if !s.IsClosed() && !s.IsHijacked() {
 				match s.WriteShared(shared) {
 					.Ok(_) => {
 						sent += 1

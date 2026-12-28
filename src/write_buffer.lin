@@ -133,7 +133,11 @@ def WriteBuffer {
 	/// Creates a handle-backed `WriteBuffer` with bounded queue capacity and batch ceiling.
 	pub fun New(queueCap: I64, batchMaxBytes: I64, policy: BackpressurePolicy) -> WriteBuffer {
 		let cap = if queueCap > 0 { queueCap } else { 256 }
-		let batchMax = if batchMaxBytes > 0 { batchMaxBytes } else { 65_536 }
+		let batchMax = if batchMaxBytes > 0 {
+			batchMaxBytes
+		} else {
+			65_536
+		}
 		let st = box WriteBufferState{
 			queue: Channel[WriteItem].New(cap)
 			policy: policy
@@ -267,7 +271,9 @@ def WriteBuffer {
 
 	fun CoalesceFromFirst(self, first: WriteItem, var batchBuf: List[U8], var carry: ?WriteItem) -> WriteBatch {
 		let st = self.state
-		if first.flush { return .Single(first.payload, first.ack) }
+		if first.flush {
+			return .Single(first.payload, first.ack)
+		}
 		let firstLen = first.payload.Len()
 		let secondOpt: ?WriteItem = match (*st).queue.TryRecv() {
 			.Ok(next) => .Some(next)
@@ -302,9 +308,13 @@ def WriteBuffer {
 			.None => {}
 		}
 		var count: I64 = 2
-		if second.flush { return .Coalesced(count, acks) }
+		if second.flush {
+			return .Coalesced(count, acks)
+		}
 		for batchBuf.Len() < (*st).batchMaxBytes {
-			if (*st).immediateClose.Load() { break }
+			if (*st).immediateClose.Load() {
+				break
+			}
 			match (*st).queue.TryRecv() {
 				.Ok(next) => {
 					let nextLen = next.payload.Len()
@@ -320,7 +330,9 @@ def WriteBuffer {
 						.None => {}
 					}
 					count += 1
-					if next.flush { break }
+					if next.flush {
+						break
+					}
 				}
 				.Empty => break
 				.Closed => break

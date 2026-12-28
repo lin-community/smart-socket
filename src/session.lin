@@ -3,6 +3,7 @@
 import core.atomic
 import std.net
 import std.time
+import std.tls
 
 /// Session lifecycle and error events delivered to `MessageProcessor` and `Plugin` chains.
 pub enum StateEvent {
@@ -13,6 +14,30 @@ pub enum StateEvent {
 	ProcessError(SocketError)
 	InputShutdown
 	SessionClosed
+	SessionHijacked
+}
+
+/// Underlying connection and unread buffered tail bytes handed off by `Session.Hijack`.
+pub enum HijackedConn {
+	Plain(net.TcpStream, List[U8])
+	Tls(tls.TlsStream, List[U8])
+	Custom(CustomTransport, List[U8])
+}
+
+enum HijackTransport {
+	Plain(net.TcpStream, Channel[Bool])
+	Tls(^tls.TlsStream)
+	Custom(CustomTransport)
+}
+
+struct HijackSlot {
+	attached: Bool
+	inCallback: Bool
+	transport: ?HijackTransport
+	readBufPtr: ?^ReadBuffer
+	claimed: Bool
+	handedOff: Bool
+	terminated: Bool
 }
 
 /// Application message handler and lifecycle callback bundle (struct-of-closures).
@@ -40,6 +65,7 @@ struct SessionState {
 	isTls: Bool
 	closed: atomic.Bool
 	closing: atomic.Bool
+	hijacked: atomic.Bool
 	paused: atomic.Bool
 	pauseWake: Channel[Bool]
 	lastReadMs: atomic.I64
@@ -50,6 +76,8 @@ struct SessionState {
 	tcp: ?net.TcpStream
 	attachments: Mutex[?Map[String, String]]
 	counters: ?^MonitorCounters
+	hijackMu: Mutex[HijackSlot]
+	handoffCh: Channel[HijackedConn ! SocketError]
 }
 
 /// Coroutine-safe handle to an active TCP, TLS, or custom-transport session.
@@ -59,7 +87,14 @@ pub struct Session {
 
 def Session {
 	/// Creates a new boxed session state handle (attachments map is allocated lazily).
-	pub fun New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: ?net.TcpStream, counters: ?^MonitorCounters) -> Session {
+	pub fun New(
+		id: I64,
+		remoteAddr: String,
+		isTls: Bool,
+		opts: ServerOptions,
+		tcp: ?net.TcpStream,
+		counters: ?^MonitorCounters
+	) -> Session {
 		let now = NowMs()
 		let wb = WriteBuffer.New(opts.writeQueueCap, opts.writeBatchMaxBytes, opts.backpressure)
 		let st = box SessionState{
@@ -68,6 +103,7 @@ def Session {
 			isTls: isTls
 			closed: atomic.Bool.New(false)
 			closing: atomic.Bool.New(false)
+			hijacked: atomic.Bool.New(false)
 			paused: atomic.Bool.New(false)
 			pauseWake: Channel[Bool].New(1)
 			lastReadMs: atomic.I64.New(now)
@@ -78,6 +114,16 @@ def Session {
 			tcp: tcp
 			attachments: Mutex[?Map[String, String]].New(.None)
 			counters: counters
+			hijackMu: Mutex[HijackSlot].New(HijackSlot{
+				attached: false
+				inCallback: false
+				transport: .None
+				readBufPtr: .None
+				claimed: false
+				handedOff: false
+				terminated: false
+			})
+			handoffCh: Channel[HijackedConn ! SocketError].New(1)
 		}
 		Session{ state: st }
 	}
@@ -103,6 +149,68 @@ def Session {
 	@NoGC
 	pub fun IsClosed(self) -> Bool {
 		(*self.state).closed.Load() || (*self.state).closing.Load()
+	}
+
+	/// Returns `true` once ownership of this session's underlying connection has been hijacked.
+	@NoGC
+	pub fun IsHijacked(self) -> Bool {
+		(*self.state).hijacked.Load()
+	}
+
+	/// Transfers ownership of the underlying transport and any buffered unread bytes to the caller.
+	///
+	/// Stops decoding/dispatching new frames, gracefully drains already-queued `WriteBuffer`
+	/// items, exits the session I/O loop without closing the underlying connection, and returns
+	/// `HijackedConn`. Safe to invoke either inside `MessageProcessor` callbacks or from an
+	/// external coroutine. Returns `.Err(.Closed)` on double-hijack or hijack-after-close.
+	pub fun Hijack(var self) -> HijackedConn ! SocketError {
+		let st = self.state
+		let claim: ?struct(HijackTransport, List[U8]) ! SocketError = (*st).hijackMu.With((slot) => {
+			if (*slot).claimed {
+				return .Err(SocketError.New(.Closed, "session already hijacked"))
+			}
+			if (*slot).terminated || (*st).closed.Load() || (*st).closing.Load() {
+				return .Err(SocketError.New(.Closed, "session is closed"))
+			}
+			if !(*slot).attached {
+				return .Err(SocketError.New(.Closed, "session is not attached to a running transport"))
+			}
+			(*slot).claimed = true
+			(*st).hijacked.Store(true)
+			if (*slot).inCallback {
+				match (*slot).transport {
+					.Some(tr) => {
+						let tail = match (*slot).readBufPtr {
+							.Some(rb) => TakeUnreadBytes(var *rb)
+							.None => List[U8].New()
+						}
+						(*slot).handedOff = true
+						(*slot).transport = .None
+						(*slot).readBufPtr = .None
+						return .Ok(.Some(.(tr, tail)))
+					}
+					.None => {}
+				}
+			}
+			.Ok(.None)
+		})
+		match claim {
+			.Err(e) => .Err(e)
+			.Ok(immediateOpt) => match immediateOpt {
+				.Some(pair) => {
+					let .(tr, tail) = pair
+					FinalizeHijackInCallback(st, tr, tail)
+				}
+				.None => {
+					(*st).wb.CloseQueue()
+					_ = (*st).pauseWake.TrySend(true)
+					match <-(*st).handoffCh {
+						.Some(res) => res
+						.None => .Err(SocketError.New(.Closed, "hijack handoff channel closed"))
+					}
+				}
+			}
+		}
 	}
 
 	/// Returns the monotonic millisecond timestamp of the last inbound read.
@@ -155,7 +263,7 @@ def Session {
 
 	/// Copies and enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
 	pub fun Write(self, data: Slice[U8]) -> Unit ! SocketError {
-		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
 			return .Err(SocketError.New(.Closed, "session is closed"))
 		}
 		self.HandleWriteResult((*self.state).wb.Enqueue(data, false))
@@ -163,7 +271,7 @@ def Session {
 
 	/// Copies and enqueues raw frame bytes and marks the batch for immediate flushing.
 	pub fun WriteFlush(self, data: Slice[U8]) -> Unit ! SocketError {
-		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
 			return .Err(SocketError.New(.Closed, "session is closed"))
 		}
 		self.HandleWriteResult((*self.state).wb.Enqueue(data, true))
@@ -171,7 +279,7 @@ def Session {
 
 	/// Takes ownership of `buf` and enqueues it with zero payload copying.
 	pub fun WriteOwned(self, var buf: List[U8]) -> Unit ! SocketError {
-		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
 			return .Err(SocketError.New(.Closed, "session is closed"))
 		}
 		self.HandleWriteResult((*self.state).wb.EnqueueOwned(var buf, false))
@@ -179,7 +287,7 @@ def Session {
 
 	/// Enqueues an immutable `SharedBytes` payload with zero copying and zero payload allocation.
 	pub fun WriteShared(self, shared: SharedBytes) -> Unit ! SocketError {
-		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
 			return .Err(SocketError.New(.Closed, "session is closed"))
 		}
 		self.HandleWriteResult((*self.state).wb.EnqueueShared(shared, false))
@@ -188,14 +296,18 @@ def Session {
 	/// Waits (zero polling) until all currently queued outbound writes have been flushed
 	/// to the underlying transport, or until `timeoutMs` expires.
 	pub fun Flush(self, timeoutMs: I64) -> Unit ! SocketError {
-		if (*self.state).closed.Load() {
+		if (*self.state).closed.Load() || (*self.state).hijacked.Load() {
 			return .Err(SocketError.New(.Closed, "session is closed"))
 		}
 		let ack = Channel[Bool].New(1)
 		try (*self.state).wb.EnqueueFlushAck(ack)
 		let waitMs = if timeoutMs > 0 { timeoutMs } else { 5_000 }
 		match ack.RecvTimeoutMs(waitMs) {
-			.Ok(ok) => if ok { .Ok(.()) } else { .Err(SocketError.New(.Closed, "write flush aborted on session close or error")) }
+			.Ok(ok) => if ok {
+				.Ok(.())
+			} else {
+				.Err(SocketError.New(.Closed, "write flush aborted on session close or error"))
+			}
 			.Empty => .Err(SocketError.New(.Timeout, "session flush timed out"))
 			.Closed => .Err(SocketError.New(.Closed, "flush ack channel closed"))
 		}
@@ -242,13 +354,28 @@ def Session {
 	///
 	/// - `immediate = false`: closes the write queue so queued messages drain before closing the socket.
 	/// - `immediate = true`: aborts pending writes, wakes paused readers, and closes the socket immediately.
+	///
+	/// No-op if the session has already been hijacked so the hijacked connection is never closed.
 	pub fun Close(self, immediate: Bool) {
-		(*self.state).closing.Store(true)
+		let st = self.state
+		let shouldProceed = (*st).hijackMu.With((slot) => {
+			if (*slot).claimed {
+				return false
+			}
+			(*st).closing.Store(true)
+			if immediate {
+				(*slot).terminated = true
+				(*st).closed.Store(true)
+			}
+			true
+		})
+		if !shouldProceed {
+			return
+		}
 		if immediate {
-			(*self.state).closed.Store(true)
-			(*self.state).wb.CloseImmediate()
-			_ = (*self.state).pauseWake.TrySend(true)
-			match (*self.state).tcp {
+			(*st).wb.CloseImmediate()
+			_ = (*st).pauseWake.TrySend(true)
+			match (*st).tcp {
 				.Some(t) => {
 					var tc = t
 					tc.Close()
@@ -256,8 +383,8 @@ def Session {
 				.None => {}
 			}
 		} else {
-			(*self.state).wb.CloseQueue()
-			_ = (*self.state).pauseWake.TrySend(true)
+			(*st).wb.CloseQueue()
+			_ = (*st).pauseWake.TrySend(true)
 		}
 	}
 
@@ -303,7 +430,7 @@ def Session {
 	/// Checks idle thresholds once and returns `(fireReadIdle, fireWriteIdle)` (edge-triggered per idle period).
 	@NoGC
 	pub fun CheckIdle(self, nowMs: I64, readIdleMs: I64, writeIdleMs: I64) -> struct(Bool, Bool) {
-		if (*self.state).closed.Load() || (*self.state).closing.Load() {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
 			return .(false, false)
 		}
 		var fireRead = false
@@ -323,7 +450,12 @@ def Session {
 }
 
 /// Dispatches `ev` to all plugins followed by `processor.onStateEvent` (never holding locks).
-pub fun DispatchStateEvent[T](session: Session, ev: StateEvent, plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+pub fun DispatchStateEvent[T](
+	session: Session,
+	ev: StateEvent,
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T]
+) {
 	var i: I64 = 0
 	for i < plugins.Len() {
 		let cb = plugins[i].onStateEvent
@@ -334,28 +466,97 @@ pub fun DispatchStateEvent[T](session: Session, ev: StateEvent, plugins: List[Pl
 	pcb(session, ev)
 }
 
-fun WaitIfPaused(session: Session) -> Bool {
-	let st = session.state
-	for (*st).paused.Load() && !(*st).closed.Load() && !(*st).closing.Load() {
-		_ = (*st).pauseWake.RecvTimeoutMs(200)
+fun TakeUnreadBytes(var rb: ReadBuffer) -> List[U8] {
+	let rem = rb.ReadableLen()
+	let out = List[U8].WithCapacity(rem)
+	if rem > 0 {
+		out.AppendSlice(rb.ReadableSlice())
 	}
-	!(*st).closed.Load() && !(*st).closing.Load()
+	rb.Clear()
+	out
 }
 
-fun DeliverDecodedMessages[T](session: Session, var readBuf: ReadBuffer, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) -> Bool {
+fun AttachHijackSession(st: ^SessionState) -> Bool {
+	(*st).hijackMu.With((slot) => {
+		if (*slot).terminated || (*st).closed.Load() {
+			false
+		} else {
+			(*slot).attached = true
+			true
+		}
+	})
+}
+
+fun EnterHijackCallback(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBuffer) -> Bool {
+	(*st).hijackMu.With((slot) => {
+		if (*slot).claimed || (*slot).terminated || (*st).closed.Load() {
+			false
+		} else {
+			(*slot).inCallback = true
+			(*slot).transport = .Some(tr)
+			(*slot).readBufPtr = .Some(readBuf)
+			true
+		}
+	})
+}
+
+fun LeaveHijackCallback(st: ^SessionState) -> Bool {
+	(*st).hijackMu.With((slot) => {
+		(*slot).inCallback = false
+		(*slot).transport = .None
+		(*slot).readBufPtr = .None
+		(*slot).claimed
+	})
+}
+
+fun TryMarkHijackTerminated(st: ^SessionState) -> Bool {
+	(*st).hijackMu.With((slot) => {
+		if (*slot).claimed {
+			false
+		} else {
+			(*slot).terminated = true
+			true
+		}
+	})
+}
+
+fun WaitIfPaused(session: Session) -> Bool {
+	let st = session.state
+	for (*st).paused.Load() && !(*st).closed.Load() && !(*st).closing.Load() && !(*st).hijacked.Load() {
+		_ = (*st).pauseWake.RecvTimeoutMs(200)
+	}
+	!(*st).closed.Load() && !(*st).closing.Load() && !(*st).hijacked.Load()
+}
+
+fun DeliverDecodedMessages[T](
+	session: Session,
+	readBuf: ^ReadBuffer,
+	tr: HijackTransport,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T]
+) -> Bool {
+	let st = session.state
 	let decFn = protocol.decode
 	let procFn = processor.process
 	for true {
-		if (*session.state).paused.Load() { return true }
-		if (*session.state).closed.Load() { return false }
-		match decFn(var readBuf) {
+		if (*st).paused.Load() {
+			return true
+		}
+		if (*st).closed.Load() || (*st).hijacked.Load() {
+			return false
+		}
+		match decFn(var *readBuf) {
 			.Ok(optMsg) => match optMsg {
 				.Some(msg) => {
-					match (*session.state).counters {
+					match (*st).counters {
 						.Some(c) => {
 							_ = (*c).messagesIn.FetchAdd(1)
 						}
 						.None => {}
+					}
+					if !EnterHijackCallback(st, tr, readBuf) {
+						return false
 					}
 					var allow = true
 					var pi: I64 = 0
@@ -365,25 +566,34 @@ fun DeliverDecodedMessages[T](session: Session, var readBuf: ReadBuffer, protoco
 							allow = false
 							break
 						}
+						if (*st).hijacked.Load() {
+							allow = false
+							break
+						}
 						pi += 1
 					}
-					if allow {
+					if allow && !(*st).hijacked.Load() {
 						procFn(session, msg)
 					}
-					if (*session.state).closed.Load() { return false }
+					let wasHijacked = LeaveHijackCallback(st)
+					if wasHijacked || (*st).closed.Load() {
+						return false
+					}
 				}
 				.None => return true
 			}
 			.Err(err) => {
-				match (*session.state).counters {
+				match (*st).counters {
 					.Some(c) => {
 						_ = (*c).decodeErrors.FetchAdd(1)
 						_ = (*c).totalErrors.FetchAdd(1)
 					}
 					.None => {}
 				}
-				DispatchStateEvent(session, .DecodeError(err), plugins, processor)
-				session.Close(true)
+				if TryMarkHijackTerminated(st) {
+					DispatchStateEvent(session, .DecodeError(err), plugins, processor)
+					session.Close(true)
+				}
 				return false
 			}
 		}

@@ -164,7 +164,9 @@ def ServerOptions {
 
 	/// Computes the effective idle-scanner interval in milliseconds.
 	pub fun EffectiveIdleScanMs(self) -> I64 {
-		if self.idleScanMs > 0 { return self.idleScanMs }
+		if self.idleScanMs > 0 {
+			return self.idleScanMs
+		}
 		var base: I64 = 0
 		if self.readIdleMs > 0 {
 			base = self.readIdleMs
@@ -172,7 +174,9 @@ def ServerOptions {
 		if self.writeIdleMs > 0 && (base == 0 || self.writeIdleMs < base) {
 			base = self.writeIdleMs
 		}
-		if base <= 0 { return 0 }
+		if base <= 0 {
+			return 0
+		}
 		var step = base / 4
 		if step < 10 {
 			step = 10

@@ -24,7 +24,9 @@ fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 	for off < total {
 		match tcp.Write(data[off..total]) {
 			.Ok(n) => {
-				if n <= 0 { return false }
+				if n <= 0 {
+					return false
+				}
 				wb.RecordSyscall(n)
 				match counters {
 					.Some(c) => {
@@ -40,13 +42,20 @@ fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 	true
 }
 
-fun WriteAllTlsStream(var stream: tls.TlsStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun WriteAllTlsStream(
+	var stream: tls.TlsStream,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters
+) -> Bool {
 	var off: I64 = 0
 	let total = data.Len()
 	for off < total {
 		match stream.Write(data[off..total]) {
 			.Ok(n) => {
-				if n <= 0 { return false }
+				if n <= 0 {
+					return false
+				}
 				wb.RecordSyscall(n)
 				match counters {
 					.Some(c) => {
@@ -62,9 +71,16 @@ fun WriteAllTlsStream(var stream: tls.TlsStream, data: Slice[U8], wb: WriteBuffe
 	true
 }
 
-fun WriteAllCustom(writeAll: (Slice[U8]) -> Unit ! SocketError, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun WriteAllCustom(
+	writeAll: (Slice[U8]) -> Unit ! SocketError,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters
+) -> Bool {
 	let total = data.Len()
-	if total <= 0 { return true }
+	if total <= 0 {
+		return true
+	}
 	match writeAll(data) {
 		.Ok(_) => {
 			wb.RecordSyscall(total)
@@ -80,155 +96,401 @@ fun WriteAllCustom(writeAll: (Slice[U8]) -> Unit ! SocketError, data: Slice[U8],
 	}
 }
 
-fun FlushBatchTcp(batch: WriteBatch, var tcp: net.TcpStream, batchBuf: List[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun FlushBatchTcp(
+	batch: WriteBatch,
+	var tcp: net.TcpStream,
+	batchBuf: List[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters
+) -> Bool {
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = if payload.Len() == 0 { true } else { WriteAllTcpStream(var tcp, payload.AsSlice(), wb, counters) }
+			let ok = if payload.Len() == 0 {
+				true
+			} else {
+				WriteAllTcpStream(var tcp, payload.AsSlice(), wb, counters)
+			}
 			NotifyAck(ack, ok)
 			ok
 		}
 		.Coalesced(_, acks) => {
-			let ok = if batchBuf.Len() == 0 { true } else { WriteAllTcpStream(var tcp, batchBuf.AsSlice(), wb, counters) }
+			let ok = if batchBuf.Len() == 0 {
+				true
+			} else {
+				WriteAllTcpStream(var tcp, batchBuf.AsSlice(), wb, counters)
+			}
 			NotifyAcks(acks, ok)
 			ok
 		}
 	}
 }
 
-fun FlushBatchTls(batch: WriteBatch, var stream: tls.TlsStream, batchBuf: List[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun FlushBatchTls(
+	batch: WriteBatch,
+	var stream: tls.TlsStream,
+	batchBuf: List[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters
+) -> Bool {
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = if payload.Len() == 0 { true } else { WriteAllTlsStream(var stream, payload.AsSlice(), wb, counters) }
+			let ok = if payload.Len() == 0 {
+				true
+			} else {
+				WriteAllTlsStream(var stream, payload.AsSlice(), wb, counters)
+			}
 			NotifyAck(ack, ok)
 			ok
 		}
 		.Coalesced(_, acks) => {
-			let ok = if batchBuf.Len() == 0 { true } else { WriteAllTlsStream(var stream, batchBuf.AsSlice(), wb, counters) }
+			let ok = if batchBuf.Len() == 0 {
+				true
+			} else {
+				WriteAllTlsStream(var stream, batchBuf.AsSlice(), wb, counters)
+			}
 			NotifyAcks(acks, ok)
 			ok
 		}
 	}
 }
 
-fun FlushBatchCustom(batch: WriteBatch, writeAll: (Slice[U8]) -> Unit ! SocketError, batchBuf: List[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun FlushBatchCustom(
+	batch: WriteBatch,
+	writeAll: (Slice[U8]) -> Unit ! SocketError,
+	batchBuf: List[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters
+) -> Bool {
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = if payload.Len() == 0 { true } else { WriteAllCustom(writeAll, payload.AsSlice(), wb, counters) }
+			let ok = if payload.Len() == 0 {
+				true
+			} else {
+				WriteAllCustom(writeAll, payload.AsSlice(), wb, counters)
+			}
 			NotifyAck(ack, ok)
 			ok
 		}
 		.Coalesced(_, acks) => {
-			let ok = if batchBuf.Len() == 0 { true } else { WriteAllCustom(writeAll, batchBuf.AsSlice(), wb, counters) }
+			let ok = if batchBuf.Len() == 0 {
+				true
+			} else {
+				WriteAllCustom(writeAll, batchBuf.AsSlice(), wb, counters)
+			}
 			NotifyAcks(acks, ok)
 			ok
+		}
+	}
+}
+
+fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[U8]) -> HijackedConn ! SocketError {
+	let wb = (*st).wb
+	let counters = (*st).counters
+	wb.CloseQueue()
+	_ = (*st).pauseWake.TrySend(true)
+	match tr {
+		.Plain(tcp, writerDone) => {
+			let writeOk = match <-writerDone {
+				.Some(ok) => ok
+				.None => false
+			}
+			var t = tcp
+			if !writeOk {
+				t.Close()
+				return .Err(SocketError.New(.Io, "write drain failed during hijack"))
+			}
+			t.SetReadTimeout(time.Duration.Zero())
+			.Ok(.Plain(t, tail))
+		}
+		.Tls(tsBox) => {
+			var batchBuf = List[U8].New()
+			var carry: ?WriteItem = .None
+			var drainOk = true
+			if !wb.IsImmediateClosed() {
+				for true {
+					let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+					match batch {
+						.Closed => break
+						_ => {
+							if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+								drainOk = false
+								break
+							}
+						}
+					}
+				}
+			}
+			if !drainOk {
+				(*tsBox).Close()
+				return .Err(SocketError.New(.Tls, "write drain failed during hijack"))
+			}
+			(*tsBox).SetReadTimeout(time.Duration.Zero())
+			.Ok(.Tls(*tsBox, tail))
+		}
+		.Custom(ct) => {
+			var batchBuf = List[U8].New()
+			var carry: ?WriteItem = .None
+			var drainOk = true
+			let writeAll = ct.writeAll
+			if !wb.IsImmediateClosed() {
+				for true {
+					let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+					match batch {
+						.Closed => break
+						_ => {
+							if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+								drainOk = false
+								break
+							}
+						}
+					}
+				}
+			}
+			if !drainOk {
+				let closeFn = ct.close
+				closeFn()
+				return .Err(SocketError.New(.Io, "write drain failed during hijack"))
+			}
+			let setTimeout = ct.setReadTimeoutMs
+			setTimeout(0)
+			.Ok(.Custom(ct, tail))
 		}
 	}
 }
 
 /// Runs a full-duplex plain TCP session with dedicated reader and writer coroutines.
-pub fun RunPlainSession[T](session: Session, tcp: net.TcpStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
-	let wb = (*session.state).wb
-	let counters = (*session.state).counters
+pub fun RunPlainSession[T](
+	session: Session,
+	tcp: net.TcpStream,
+	opts: ServerOptions,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T]
+) {
+	let st = session.state
+	let wb = (*st).wb
+	let counters = (*st).counters
+	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
+	var rtcp = tcp
+	rtcp.SetReadTimeout(time.Duration.FromMillis(pollMs))
 
+	if !AttachHijackSession(st) {
+		rtcp.Close()
+		(*st).closed.Store(true)
+		return
+	}
+
+	let writerDone = Channel[Bool].New(1)
 	// Writer coroutine allocates batchBuf lazily (0 B for idle or `.Single`-only sessions).
 	let writerHandle = spawn {
 		var wtcp = tcp
 		var batchBuf = List[U8].New()
 		var carry: ?WriteItem = .None
+		var writeOk = true
 		for true {
 			let batch = wb.WaitAndDrainWriteBatch(var batchBuf, var carry)
 			match batch {
 				.Closed => break
 				_ => {
 					if !FlushBatchTcp(batch, var wtcp, batchBuf, wb, counters) {
-						(*session.state).closed.Store(true)
+						writeOk = false
+						(*st).closed.Store(true)
 						wb.CloseImmediate()
 						break
 					}
 				}
 			}
 		}
-		wtcp.Close()
+		let shouldClose = (*st).hijackMu.With((slot) => {
+			if (*slot).claimed {
+				false
+			} else {
+				(*slot).terminated = true
+				true
+			}
+		})
+		if shouldClose {
+			wtcp.Close()
+		}
+		_ = writerDone.TrySend(writeOk)
 	}
 
-	DispatchStateEvent(session, .NewSession, plugins, processor)
-
-	var rtcp = tcp
-	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 { opts.readBufferBytes } else { 2048 }
+	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
+		opts.readBufferBytes
+	} else {
+		2048
+	}
 	var readChunk = initialReadCap
-	var readBuf = ReadBuffer.New(initialReadCap, opts.maxReadBufferBytes)
-	for true {
-		if (*session.state).closed.Load() { break }
-		if (*session.state).paused.Load() {
-			if !WaitIfPaused(session) { break }
-			if readBuf.ReadableLen() > 0 {
-				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+	let readBuf = box ReadBuffer.New(initialReadCap, opts.maxReadBufferBytes)
+	let tr = HijackTransport.Plain(rtcp, writerDone)
+
+	var hijackedEarly = false
+	if EnterHijackCallback(st, tr, readBuf) {
+		DispatchStateEvent(session, .NewSession, plugins, processor)
+		hijackedEarly = LeaveHijackCallback(st)
+	} else {
+		hijackedEarly = true
+	}
+
+	for !hijackedEarly {
+		if (*st).closed.Load() || (*st).hijacked.Load() {
+			break
+		}
+		if (*st).paused.Load() {
+			if !WaitIfPaused(session) {
+				break
+			}
+			if (*readBuf).ReadableLen() > 0 {
+				if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
 					break
 				}
-				if (*session.state).paused.Load() { continue }
+				if (*st).paused.Load() {
+					continue
+				}
 			}
 		}
-		if (*session.state).closing.Load() { break }
-		match readBuf.ReadFromTcp(var rtcp, readChunk) {
+		if (*st).closing.Load() || (*st).hijacked.Load() {
+			break
+		}
+		match (*readBuf).ReadFromTcp(var rtcp, readChunk) {
 			.Ok(n) => {
 				if n == 0 {
-					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					if TryMarkHijackTerminated(st) {
+						DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					}
 					break
 				}
 				if n >= readChunk && readChunk < opts.readBufferBytes {
 					let nextChunk = readChunk * 2
-					readChunk = if nextChunk < opts.readBufferBytes { nextChunk } else { opts.readBufferBytes }
+					readChunk = if nextChunk < opts.readBufferBytes {
+						nextChunk
+					} else {
+						opts.readBufferBytes
+					}
 				}
 				session.MarkRead(n)
-				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+				if (*st).hijacked.Load() {
+					break
+				}
+				if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
 					break
 				}
 			}
 			.Err(err) => {
-				if err.kind == .Timeout { continue }
-				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
-					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				if err.kind == .Timeout {
+					continue
+				}
+				if !(*st).closing.Load() && !(*st).closed.Load() && !(*st).hijacked.Load() {
+					if TryMarkHijackTerminated(st) {
+						DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					}
 				}
 				break
 			}
 		}
 	}
 
-	if !(*session.state).closed.Load() {
+	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With((slot) => {
+		let c = (*slot).claimed
+		let h = (*slot).handedOff
+		if !c {
+			(*slot).terminated = true
+		}
+		.(c, h)
+	})
+
+	if alreadyHandedOff {
+		_ = writerHandle.Join()
+		(*st).hijackMu.With((slot) => {
+			(*slot).terminated = true
+		})
+		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
+		return
+	}
+
+	if isClaimed {
+		wb.CloseQueue()
+		_ = writerHandle.Join()
+		let writeOk = match <-writerDone {
+			.Some(ok) => ok
+			.None => false
+		}
+		(*st).hijackMu.With((slot) => {
+			(*slot).handedOff = true
+			(*slot).terminated = true
+		})
+		if writeOk {
+			let tail = TakeUnreadBytes(var *readBuf)
+			rtcp.SetReadTimeout(time.Duration.Zero())
+			_ = (*st).handoffCh.TrySend(.Ok(.Plain(rtcp, tail)))
+		} else {
+			rtcp.Close()
+			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Io, "write drain failed during hijack")))
+		}
+		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
+		return
+	}
+
+	if !(*st).closed.Load() {
 		wb.CloseQueue()
 	}
 	_ = writerHandle.Join()
-	(*session.state).closed.Store(true)
+	(*st).closed.Store(true)
 	DispatchStateEvent(session, .SessionClosed, plugins, processor)
 }
 
 /// Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
-pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
-	var ts = stream
+pub fun RunTlsSession[T](
+	session: Session,
+	stream: tls.TlsStream,
+	opts: ServerOptions,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T]
+) {
+	let st = session.state
+	let tsBox = box stream
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
-	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
+	(*tsBox).SetReadTimeout(time.Duration.FromMillis(pollMs))
 
-	let wb = (*session.state).wb
-	let counters = (*session.state).counters
+	if !AttachHijackSession(st) {
+		(*tsBox).Close()
+		(*st).closed.Store(true)
+		return
+	}
+
+	let wb = (*st).wb
+	let counters = (*st).counters
 	var batchBuf = List[U8].New()
 	var carry: ?WriteItem = .None
-	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 { opts.readBufferBytes } else { 2048 }
+	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
+		opts.readBufferBytes
+	} else {
+		2048
+	}
 	var readChunk = initialReadCap
-	var readBuf = ReadBuffer.New(initialReadCap, opts.maxReadBufferBytes)
+	let readBuf = box ReadBuffer.New(initialReadCap, opts.maxReadBufferBytes)
+	let tr = HijackTransport.Tls(tsBox)
 
-	DispatchStateEvent(session, .NewSession, plugins, processor)
+	var hijackedEarly = false
+	if EnterHijackCallback(st, tr, readBuf) {
+		DispatchStateEvent(session, .NewSession, plugins, processor)
+		hijackedEarly = LeaveHijackCallback(st)
+	} else {
+		hijackedEarly = true
+	}
 
-	for true {
+	for !hijackedEarly {
 		for true {
 			let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchTls(batch, var ts, batchBuf, wb, counters) {
-						(*session.state).closed.Store(true)
+					if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+						(*st).closed.Store(true)
 						wb.CloseImmediate()
 						break
 					}
@@ -236,45 +498,109 @@ pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOp
 			}
 		}
 
-		if wb.IsImmediateClosed() || (*session.state).closed.Load() || (*session.state).closing.Load() {
+		if wb.IsImmediateClosed() || (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
 			break
 		}
-		if (*session.state).paused.Load() {
-			_ = (*session.state).pauseWake.RecvTimeoutMs(pollMs)
+		if (*st).paused.Load() {
+			_ = (*st).pauseWake.RecvTimeoutMs(pollMs)
 			continue
 		}
-		if readBuf.ReadableLen() > 0 {
-			let beforeLen = readBuf.ReadableLen()
-			if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+		if (*readBuf).ReadableLen() > 0 {
+			let beforeLen = (*readBuf).ReadableLen()
+			if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
 				break
 			}
-			if (*session.state).paused.Load() || (*session.state).closing.Load() || readBuf.ReadableLen() < beforeLen {
+			if (*st).paused.Load() || (*st).closing.Load() || (*st).hijacked.Load() ||
+					(*readBuf).ReadableLen() < beforeLen {
 				continue
 			}
 		}
-		match readBuf.ReadFromTls(var ts, readChunk) {
+		match (*readBuf).ReadFromTls(var *tsBox, readChunk) {
 			.Ok(n) => {
 				if n == 0 {
-					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					if TryMarkHijackTerminated(st) {
+						DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					}
 					break
 				}
 				if n >= readChunk && readChunk < opts.readBufferBytes {
 					let nextChunk = readChunk * 2
-					readChunk = if nextChunk < opts.readBufferBytes { nextChunk } else { opts.readBufferBytes }
+					readChunk = if nextChunk < opts.readBufferBytes {
+						nextChunk
+					} else {
+						opts.readBufferBytes
+					}
 				}
 				session.MarkRead(n)
-				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+				if (*st).hijacked.Load() {
+					break
+				}
+				if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
 					break
 				}
 			}
 			.Err(err) => {
-				if err.kind == .Timeout { continue }
-				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
-					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				if err.kind == .Timeout {
+					continue
+				}
+				if !(*st).closing.Load() && !(*st).closed.Load() && !(*st).hijacked.Load() {
+					if TryMarkHijackTerminated(st) {
+						DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					}
 				}
 				break
 			}
 		}
+	}
+
+	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With((slot) => {
+		let c = (*slot).claimed
+		let h = (*slot).handedOff
+		if !c {
+			(*slot).terminated = true
+		}
+		.(c, h)
+	})
+
+	if alreadyHandedOff {
+		(*st).hijackMu.With((slot) => {
+			(*slot).terminated = true
+		})
+		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
+		return
+	}
+
+	if isClaimed {
+		var drainOk = true
+		if !wb.IsImmediateClosed() {
+			for true {
+				let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+				match batch {
+					.Closed => break
+					_ => {
+						if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+							drainOk = false
+							break
+						}
+					}
+				}
+			}
+		}
+		wb.CloseQueue()
+		(*st).hijackMu.With((slot) => {
+			(*slot).handedOff = true
+			(*slot).terminated = true
+		})
+		if drainOk {
+			let tail = TakeUnreadBytes(var *readBuf)
+			(*tsBox).SetReadTimeout(time.Duration.Zero())
+			_ = (*st).handoffCh.TrySend(.Ok(.Tls(*tsBox, tail)))
+		} else {
+			(*tsBox).Close()
+			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Tls, "write drain failed during hijack")))
+		}
+		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
+		return
 	}
 
 	if !wb.IsImmediateClosed() {
@@ -283,20 +609,30 @@ pub fun RunTlsSession[T](session: Session, stream: tls.TlsStream, opts: ServerOp
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchTls(batch, var ts, batchBuf, wb, counters) { break }
+					if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+						break
+					}
 				}
 			}
 		}
 	}
 
 	wb.CloseQueue()
-	(*session.state).closed.Store(true)
-	ts.Close()
+	(*st).closed.Store(true)
+	(*tsBox).Close()
 	DispatchStateEvent(session, .SessionClosed, plugins, processor)
 }
 
 /// Runs a pluggable `CustomTransport` session in a single-owner protected I/O loop (`--race` clean).
-pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T]) {
+pub fun RunCustomSession[T](
+	session: Session,
+	transport: CustomTransport,
+	opts: ServerOptions,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T]
+) {
+	let st = session.state
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
 	let setTimeout = transport.setReadTimeoutMs
 	setTimeout(pollMs)
@@ -304,24 +640,42 @@ pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: 
 	let readInto = transport.readInto
 	let writeAll = transport.writeAll
 	let closeFn = transport.close
-	let wb = (*session.state).wb
-	let counters = (*session.state).counters
+
+	if !AttachHijackSession(st) {
+		closeFn()
+		(*st).closed.Store(true)
+		return
+	}
+
+	let wb = (*st).wb
+	let counters = (*st).counters
 	var batchBuf = List[U8].New()
 	var carry: ?WriteItem = .None
-	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 { opts.readBufferBytes } else { 2048 }
+	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
+		opts.readBufferBytes
+	} else {
+		2048
+	}
 	var readChunk = initialReadCap
-	var readBuf = ReadBuffer.New(initialReadCap, opts.maxReadBufferBytes)
+	let readBuf = box ReadBuffer.New(initialReadCap, opts.maxReadBufferBytes)
+	let tr = HijackTransport.Custom(transport)
 
-	DispatchStateEvent(session, .NewSession, plugins, processor)
+	var hijackedEarly = false
+	if EnterHijackCallback(st, tr, readBuf) {
+		DispatchStateEvent(session, .NewSession, plugins, processor)
+		hijackedEarly = LeaveHijackCallback(st)
+	} else {
+		hijackedEarly = true
+	}
 
-	for true {
+	for !hijackedEarly {
 		for true {
 			let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
 			match batch {
 				.Closed => break
 				_ => {
 					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
-						(*session.state).closed.Store(true)
+						(*st).closed.Store(true)
 						wb.CloseImmediate()
 						break
 					}
@@ -329,45 +683,109 @@ pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: 
 			}
 		}
 
-		if wb.IsImmediateClosed() || (*session.state).closed.Load() || (*session.state).closing.Load() {
+		if wb.IsImmediateClosed() || (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
 			break
 		}
-		if (*session.state).paused.Load() {
-			_ = (*session.state).pauseWake.RecvTimeoutMs(pollMs)
+		if (*st).paused.Load() {
+			_ = (*st).pauseWake.RecvTimeoutMs(pollMs)
 			continue
 		}
-		if readBuf.ReadableLen() > 0 {
-			let beforeLen = readBuf.ReadableLen()
-			if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+		if (*readBuf).ReadableLen() > 0 {
+			let beforeLen = (*readBuf).ReadableLen()
+			if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
 				break
 			}
-			if (*session.state).paused.Load() || (*session.state).closing.Load() || readBuf.ReadableLen() < beforeLen {
+			if (*st).paused.Load() || (*st).closing.Load() || (*st).hijacked.Load() ||
+					(*readBuf).ReadableLen() < beforeLen {
 				continue
 			}
 		}
-		match readBuf.ReadFromCustom(readInto, readChunk) {
+		match (*readBuf).ReadFromCustom(readInto, readChunk) {
 			.Ok(n) => {
 				if n == 0 {
-					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					if TryMarkHijackTerminated(st) {
+						DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					}
 					break
 				}
 				if n >= readChunk && readChunk < opts.readBufferBytes {
 					let nextChunk = readChunk * 2
-					readChunk = if nextChunk < opts.readBufferBytes { nextChunk } else { opts.readBufferBytes }
+					readChunk = if nextChunk < opts.readBufferBytes {
+						nextChunk
+					} else {
+						opts.readBufferBytes
+					}
 				}
 				session.MarkRead(n)
-				if !DeliverDecodedMessages(session, var readBuf, protocol, plugins, processor) {
+				if (*st).hijacked.Load() {
+					break
+				}
+				if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
 					break
 				}
 			}
 			.Err(err) => {
-				if err.kind == .Timeout { continue }
-				if !(*session.state).closing.Load() && !(*session.state).closed.Load() {
-					DispatchStateEvent(session, .InputShutdown, plugins, processor)
+				if err.kind == .Timeout {
+					continue
+				}
+				if !(*st).closing.Load() && !(*st).closed.Load() && !(*st).hijacked.Load() {
+					if TryMarkHijackTerminated(st) {
+						DispatchStateEvent(session, .InputShutdown, plugins, processor)
+					}
 				}
 				break
 			}
 		}
+	}
+
+	let .(isClaimed, alreadyHandedOff) = (*st).hijackMu.With((slot) => {
+		let c = (*slot).claimed
+		let h = (*slot).handedOff
+		if !c {
+			(*slot).terminated = true
+		}
+		.(c, h)
+	})
+
+	if alreadyHandedOff {
+		(*st).hijackMu.With((slot) => {
+			(*slot).terminated = true
+		})
+		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
+		return
+	}
+
+	if isClaimed {
+		var drainOk = true
+		if !wb.IsImmediateClosed() {
+			for true {
+				let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
+				match batch {
+					.Closed => break
+					_ => {
+						if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+							drainOk = false
+							break
+						}
+					}
+				}
+			}
+		}
+		wb.CloseQueue()
+		(*st).hijackMu.With((slot) => {
+			(*slot).handedOff = true
+			(*slot).terminated = true
+		})
+		if drainOk {
+			let tail = TakeUnreadBytes(var *readBuf)
+			setTimeout(0)
+			_ = (*st).handoffCh.TrySend(.Ok(.Custom(transport, tail)))
+		} else {
+			closeFn()
+			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Io, "write drain failed during hijack")))
+		}
+		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
+		return
 	}
 
 	if !wb.IsImmediateClosed() {
@@ -376,14 +794,16 @@ pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: 
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) { break }
+					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+						break
+					}
 				}
 			}
 		}
 	}
 
 	wb.CloseQueue()
-	(*session.state).closed.Store(true)
+	(*st).closed.Store(true)
 	closeFn()
 	DispatchStateEvent(session, .SessionClosed, plugins, processor)
 }

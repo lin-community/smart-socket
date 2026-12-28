@@ -43,7 +43,12 @@ def MonitorSnapshot: Eq {
 	/// Returns `true` if all counters match exactly.
 	@NoGC
 	pub fun Eq(self, other: MonitorSnapshot) -> Bool {
-		self.activeSessions == other.activeSessions && self.totalAccepted == other.totalAccepted && self.totalRejected == other.totalRejected && self.messagesIn == other.messagesIn && self.messagesOut == other.messagesOut && self.bytesIn == other.bytesIn && self.bytesOut == other.bytesOut && self.droppedWrites == other.droppedWrites && self.decodeErrors == other.decodeErrors && self.totalErrors == other.totalErrors
+		self.activeSessions == other.activeSessions &&
+			self.totalAccepted == other.totalAccepted &&
+			self.totalRejected == other.totalRejected && self.messagesIn == other.messagesIn &&
+			self.messagesOut == other.messagesOut && self.bytesIn == other.bytesIn &&
+			self.bytesOut == other.bytesOut && self.droppedWrites == other.droppedWrites &&
+			self.decodeErrors == other.decodeErrors && self.totalErrors == other.totalErrors
 	}
 }
 
@@ -258,7 +263,9 @@ def[T] HeartPlugin[T] {
 
 	/// Evaluates heartbeat timeout/send rules for `session` at `nowMs` without holding locks during callbacks.
 	pub fun CheckAt(self, session: Session, nowMs: I64) {
-		if session.IsClosed() { return }
+		if session.IsClosed() || session.IsHijacked() {
+			return
+		}
 		let sid = session.Id()
 		let seen = self.lastSeenMs.With((m) => (*m).GetOr(sid, session.LastReadMs()))
 		if self.timeoutMs > 0 && nowMs - seen >= self.timeoutMs {
@@ -317,6 +324,14 @@ def[T] HeartPlugin[T] {
 							_ = (*m).Delete(sid)
 						})
 					}
+					.SessionHijacked => {
+						seenMu.With((m) => {
+							_ = (*m).Delete(sid)
+						})
+						sentMu.With((m) => {
+							_ = (*m).Delete(sid)
+						})
+					}
 					_ => {}
 				}
 			}
@@ -350,11 +365,15 @@ pub struct RateLimiterPlugin[T] {
 /// Extracts the bare IP literal from `"host:port"` or `"[ipv6]:port"`.
 pub fun ExtractRemoteIp(addr: String) -> String {
 	let n = addr.Len()
-	if n == 0 { return "" }
+	if n == 0 {
+		return ""
+	}
 	if addr.ByteAt(0) == b'[' {
 		var i: I64 = 1
 		for i < n {
-			if addr.ByteAt(i) == b']' { return String.FromBytes(addr.Bytes()[1..i]) }
+			if addr.ByteAt(i) == b']' {
+				return String.FromBytes(addr.Bytes()[1..i])
+			}
 			i += 1
 		}
 		return addr
@@ -367,13 +386,21 @@ pub fun ExtractRemoteIp(addr: String) -> String {
 		}
 		i += 1
 	}
-	if lastColon > 0 { return String.FromBytes(addr.Bytes()[0..lastColon]) }
+	if lastColon > 0 {
+		return String.FromBytes(addr.Bytes()[0..lastColon])
+	}
 	addr
 }
 
 fun ConsumeBucket(var bucket: TokenBucket, ratePerSec: F64, burst: F64, nowMs: I64) -> Bool {
-	if ratePerSec <= 0.0 { return true }
-	let elapsedMs = if nowMs > bucket.lastMs { nowMs - bucket.lastMs } else { 0 }
+	if ratePerSec <= 0.0 {
+		return true
+	}
+	let elapsedMs = if nowMs > bucket.lastMs {
+		nowMs - bucket.lastMs
+	} else {
+		0
+	}
 	var tokens = bucket.tokens + elapsedMs as F64 / 1000.0 * ratePerSec
 	if tokens > burst {
 		tokens = burst
@@ -389,10 +416,24 @@ fun ConsumeBucket(var bucket: TokenBucket, ratePerSec: F64, burst: F64, nowMs: I
 
 def[T] RateLimiterPlugin[T] {
 	/// Creates a rate limiter with optional per-session and global message/sec limits (`0` disables).
-	pub fun New(sessionRatePerSec: F64, sessionBurst: F64, globalRatePerSec: F64, globalBurst: F64, disconnectOnLimit: Bool) -> RateLimiterPlugin[T] {
+	pub fun New(
+		sessionRatePerSec: F64,
+		sessionBurst: F64,
+		globalRatePerSec: F64,
+		globalBurst: F64,
+		disconnectOnLimit: Bool
+	) -> RateLimiterPlugin[T] {
 		let now = time.NowNanos() / 1_000_000
-		let sBurst = if sessionBurst > 0.0 { sessionBurst } else { sessionRatePerSec }
-		let gBurst = if globalBurst > 0.0 { globalBurst } else { globalRatePerSec }
+		let sBurst = if sessionBurst > 0.0 {
+			sessionBurst
+		} else {
+			sessionRatePerSec
+		}
+		let gBurst = if globalBurst > 0.0 {
+			globalBurst
+		} else {
+			globalRatePerSec
+		}
 		let initState = RateLimiterState{
 			blacklist: Map[String, Bool].New()
 			whitelist: Map[String, Bool].New()
@@ -425,8 +466,12 @@ def[T] RateLimiterPlugin[T] {
 	pub fun AllowAddr(self, remoteAddr: String) -> Bool {
 		let ip = ExtractRemoteIp(remoteAddr)
 		self.state.With((st) => {
-			if (*st).blacklist.Has(ip) { return false }
-			if (*st).useWhitelist && !(*st).whitelist.Has(ip) { return false }
+			if (*st).blacklist.Has(ip) {
+				return false
+			}
+			if (*st).useWhitelist && !(*st).whitelist.Has(ip) {
+				return false
+			}
 			true
 		})
 	}
@@ -438,13 +483,17 @@ def[T] RateLimiterPlugin[T] {
 				var gb = (*st).globalBucket
 				let okGlobal = ConsumeBucket(var gb, (*st).globalRatePerSec, (*st).globalBurst, nowMs)
 				(*st).globalBucket = gb
-				if !okGlobal { return false }
+				if !okGlobal {
+					return false
+				}
 			}
 			if (*st).sessionRatePerSec > 0.0 {
 				var sb = (*st).sessionBuckets.GetOr(sessionId, TokenBucket{ tokens: (*st).sessionBurst; lastMs: nowMs })
 				let okSess = ConsumeBucket(var sb, (*st).sessionRatePerSec, (*st).sessionBurst, nowMs)
 				(*st).sessionBuckets.Set(sessionId, sb)
-				if !okSess { return false }
+				if !okSess {
+					return false
+				}
 			}
 			true
 		})
@@ -469,8 +518,12 @@ def[T] RateLimiterPlugin[T] {
 			shouldAccept: (addr: String) => {
 				let ip = ExtractRemoteIp(addr)
 				stateMu.With((st) => {
-					if (*st).blacklist.Has(ip) { return false }
-					if (*st).useWhitelist && !(*st).whitelist.Has(ip) { return false }
+					if (*st).blacklist.Has(ip) {
+						return false
+					}
+					if (*st).useWhitelist && !(*st).whitelist.Has(ip) {
+						return false
+					}
 					true
 				})
 			}
@@ -499,6 +552,12 @@ def[T] RateLimiterPlugin[T] {
 			onStateEvent: (s: Session, ev: StateEvent) => {
 				match ev {
 					.SessionClosed => {
+						let sid = s.Id()
+						stateMu.With((st) => {
+							_ = (*st).sessionBuckets.Delete(sid)
+						})
+					}
+					.SessionHijacked => {
 						let sid = s.Id()
 						stateMu.With((st) => {
 							_ = (*st).sessionBuckets.Delete(sid)
