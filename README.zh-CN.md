@@ -1,5 +1,7 @@
 # smart-socket
 
+[English](README.md) | 简体中文
+
 纯 Lin 极简高性能 TCP/TLS/UDP 长连接引擎，基于 Lin 原生 M:N 协程与内核轮询器（`kqueue`/`epoll`/`IOCP`）构建，坚守 **0 外部依赖** 与三刀 `smart-socket` 的极简分层设计理念。
 
 - **100% 纯 Lin（`[pure]`）**：零 FFI、零外部依赖；仅在 `core.simd.U8x16.Load` 的 `fixed` 钉扎区域内使用带 `// SAFETY:` 注释的边界安全指针读取。
@@ -11,12 +13,14 @@
 
 ## 安装
 
-在 `lin.toml` 中添加依赖：
+要求 Lin `>=0.22.0`。在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.0" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.3" }
 ```
+
+`0.2.3` 已适配 `std.tls` 0.22 接口，并引入原地 `mem.Move` 压缩、`mem.Equal` `FindBytes` 与零拷贝 `LengthField` 解码优化。
 
 ## 快速开始
 
@@ -59,7 +63,7 @@ pub fun Main() {
 
 ## 性能基线（0.1.0 -> 0.2.0）
 
-在 `lin 0.21.0`（`aarch64-macos`）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
+在 `aarch64-macos` 下执行 `lin bench . --samples 5 --time 200ms` 的历史基线（当前包要求 Lin `>=0.22.0`）：
 
 | Benchmark | 0.1.0 中位数 | 0.2.0 中位数 | 波动 (+/-) | 吞吐 | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,7 +81,7 @@ pub fun Main() {
 
 - 因 `std.tls.TlsStream` 的 `Read` / `Write` 均需 `var self`，TLS 1.3 与 `CustomTransport` 会话采用单拥有者受保护 I/O 循环（Unix `20 ms` / Windows `50 ms` 轮询读超时）；明文 TCP 会话为真读写双协程全双工。
 - `LengthFieldProtocol`、`DelimiterProtocol`、`LineProtocol` 均在分配载荷缓冲前校验硬上限，`headerBytes` 仅支持 `2` 或 `4`。
-- Lin `0.21.0` 暂不支持函数默认参数，因此 `Flush(timeoutMs)`、协议工厂与 `UdpServer.New` 需显式传入参数。
+- `Flush(timeoutMs)`、协议工厂与 `UdpServer.New` 需显式传入参数。
 - 内置 `std.tls` 服务端面向 TLS 1.3 单证书部署；mTLS / 国密 TLCP / 自定义加密封装可通过 `WithTransportAdapter` 接入。
 
 ## 许可证

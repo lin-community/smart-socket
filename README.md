@@ -1,5 +1,7 @@
 # smart-socket
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin minimalist high-performance TCP/TLS/UDP long-connection engine built on Lin's M:N coroutines and netpoller (`kqueue`/`epoll`/`IOCP`), inspired by Java's `smart-socket`.
 
 - **100% pure Lin (`[pure]`)**: zero FFI, zero external dependencies; the only `unsafe` lines are bounded `fixed`-pinned `core.simd.U8x16.Load` calls annotated with `// SAFETY:`.
@@ -11,12 +13,14 @@ Pure-Lin minimalist high-performance TCP/TLS/UDP long-connection engine built on
 
 ## Installation
 
-Add `smart-socket` to `lin.toml`:
+Requires Lin `>=0.22.0`. Add `smart-socket` to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.0" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.3" }
 ```
+
+Recent `0.2.3` updates align with `std.tls` 0.22 APIs and add in-place `mem.Move` compaction, `mem.Equal` `FindBytes`, and hoisted zero-copy `LengthField` decoding.
 
 ## Quick Start
 
@@ -59,7 +63,7 @@ See [`examples/echo_server.lin`](examples/echo_server.lin) and [`examples/length
 
 ## Performance Baselines (0.1.0 -> 0.2.0)
 
-Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.21.0` (`aarch64-macos`):
+Measured historically with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (baseline prior to 0.2.3; package now requires Lin `>=0.22.0`):
 
 | Benchmark | 0.1.0 Median | 0.2.0 Median | +/- | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,7 +81,7 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.21.0` (`aarch64-m
 
 - TLS 1.3 (`std.tls.TlsStream`) and `CustomTransport` sessions run a single-owner I/O loop with a short poll read timeout (`20 ms` Unix / `50 ms` Windows); plain TCP sessions run true full-duplex reader/writer coroutines.
 - `LengthFieldProtocol`, `DelimiterProtocol`, and `LineProtocol` enforce `maxFrameBytes` / `maxLineBytes` before allocating payload buffers; `headerBytes` must be `2` or `4`.
-- Lin `0.21.0` does not support default function arguments, so `Flush(timeoutMs)`, `Protocol[T]` factories, and `UdpServer.New` take explicit arguments.
+- `Flush(timeoutMs)`, `Protocol[T]` factories, and `UdpServer.New` take explicit arguments.
 - Built-in `std.tls` server support targets TLS 1.3 single-certificate deployments; plug in mTLS / TLCP / custom framing via `WithTransportAdapter`.
 
 ## License
