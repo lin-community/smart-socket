@@ -4,7 +4,9 @@
 
 纯 Lin 极简高性能 TCP/TLS/UDP 长连接引擎，基于 Lin 原生 M:N 协程与内核轮询器（`kqueue`/`epoll`/`IOCP`）构建，坚守 **0 外部依赖** 与三刀 `smart-socket` 的极简分层设计理念。
 
-- **100% 纯 Lin（`[pure]`）**：零 FFI、零外部依赖；仅在 `core.simd.U8x16.Load` 的 `fixed` 钉扎区域内使用带 `// SAFETY:` 注释的边界安全指针读取。
+- **100% 纯 Lin（`[pure]`）**：零 FFI、零外部依赖；仅在受边界保护的 `fixed` 钉扎 SIMD / 指针热路径中使用带 `// SAFETY:` 注释的 `unsafe`。
+- **扁平零分配 `ByteTree[V]` 与 `FixedByteBuf`**：缓存驻留的双数组压缩基数树（256 项 O(1) 根跳表 + 稠密子节点分派），支持精确字节匹配、ASCII 大小写折叠（`MatchAsciiFold`）、最长前缀路由（`MatchLongestPrefix`）、单趟分隔符扫描（`MatchUntil` / `MatchUntilAsciiFold`）与冻结后无锁并发读取（`@NoGC`、`0 B/op`，较线协议 `Map[String, I64]` 快 **4.1×–5.5×**）；搭配 `@NoGC` 固定容量 `FixedByteBuf` 零分配拼装帧头。
+- **可选协程本地直写模式与无锁会话工厂**：开启 `ServerOptions.directWrite = true` 后单连接仅需 1 条 M:N 协程与合并输出缓冲（`Session.AppendOut`、`WriteOutWith`、`FlushOut`、`FlushOutVectored*`、`SendFileOut`），支持高水位 `outBufMaxRetain` 自动回缩；配合 `QuickServer.WithSessionFactory` / `WithProcessorFactory` 与无锁 `SetUserData` / `SetRawAttachment`，彻底消除全局会话锁与写队列 channel 跳转（`c=64, p=16` 流水线吞吐达 **1.92M–2.14M RPS**，较异步模式提升 **3.11×**）。
 - **不可变零拷贝广播**：`SharedBytes` + `WritePayload` + `WriteBatch.Single` 让单帧大包直接写 `Slice[U8]`（零拷贝进 `batchBuf`），`WriteBatch.Coalesced` 自动合并多条小帧；零轮询 `Session.Flush(timeoutMs)` 通用于 Plain TCP / TLS 1.3 / `CustomTransport`。
 - **SIMD 扫描与 0 分配解码**：`core.simd.U8x16` 向量化 `ReadBuffer.FindByte` / `FindBytes`（`7.64 GB/s`、`0 B/op`）；`PeekLengthField` / `PeekSlice` / `DecodeLengthFramesZeroCopy` 100 帧粘包仅 `10.0 us · 0 B/op · 0 allocs/op`。
 - **分片有序 UDP 虚拟会话**：`UdpServer[T]` / `UdpClient[T]` 将无连接远端 `SocketAddr` 映射为有状态 `UdpSession`（0 每会话常驻协程），内置 Fail-Closed 硬上限、TTL 过期驱逐与 `Fnv1a64(remoteAddr) % workerCount` 分片严格保序派发。
@@ -17,10 +19,10 @@
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.4" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.5" }
 ```
 
-`0.2.4` 面向官方 `Lin 0.22.0-rc.1` 深度加固：在 `WriteVectored*` 与 `SendFile` 基础上新增 `HijackedConn.SpliceTo` / `SpliceTcp` 零拷贝代理转发，修复 `SwitchableProtocol` 流水线升级（含 `PauseRead`/`ResumeRead` 竞态）与即时关闭时的 `Flush` 唤醒，并在 UDP 首包解码失败时回滚会话防止伪造垃圾包耗尽 `maxSessions`。
+`0.2.5` 新增扁平零分配 `@NoGC` `ByteTree[V]` 基数树（精确匹配、ASCII 大小写折叠、最长前缀、单趟 `MatchUntil` 与无锁 `Freeze()`）、`@NoGC` `FixedByteBuf` 帧头缓冲、可选协程本地 `directWrite` 直写模式（`Session.AppendOut` / `WriteOutWith` / `FlushOut*` / `SendFileOut` / `BufferedReadLen` 及 `outBufMaxRetain` 高水位回缩）、`QuickServer.WithSessionFactory` / `WithProcessorFactory`、无锁 `Session.SetUserData` / `SetRawAttachment` 及 `ReadBuffer.FindByteFrom` / `FindBytesFrom` / `ShrinkIfOversized`，100% 保持 SemVer 向后兼容（`0 breaking`）。
 
 ## 快速开始
 
@@ -55,11 +57,11 @@ pub fun Main() {
 ## 核心 API
 
 - **错误与配置**：`SocketErrorKind`、`SocketError`、`BackpressurePolicy`、`ServerOptions`、`UdpOptions`
-- **零拷贝缓冲**：`ReadBuffer`（`PeekLengthField`、`PeekSlice`、SIMD `FindByte` / `FindBytes`）、`SharedBytes`（`FromOwned`、`FromSlice`、`FromString`）、`WritePayload`、`WriteBatch`、`WriteBuffer`（`Enqueue`、`EnqueueOwned`、`EnqueueShared`、`EnqueueFlushAck`、`WaitAndDrainWriteBatch`、`TryDrainWriteBatch`）
+- **零拷贝缓冲与基数树**：`ReadBuffer`（`PeekLengthField`、`PeekSlice`、SIMD `FindByte` / `FindByteFrom` / `FindBytes` / `FindBytesFrom`、`ShrinkIfOversized`）、`ByteTree[V]`（`New`、`NewAsciiFold`、`Insert`、`Freeze`、`Match`、`MatchAsciiFold`、`MatchLongestPrefix`、`MatchUntil`、`MatchUntilAsciiFold`）、`FixedByteBuf`、`AppendI64Ascii`、`AppendU64Hex`、`SharedBytes`、`WritePayload`、`WriteBatch`、`WriteBuffer`
 - **协议与升级**：`Protocol[T]`、`SwitchableProtocol[T]`、`DecodeLengthFramesZeroCopy`、`LengthFieldProtocol`、`DelimiterProtocol`、`FixedLengthProtocol`、`LineProtocol`、`IsValidUtf8Bytes`
-- **会话与传输层**：`StateEvent`、`MessageProcessor[T]`、`Session`（`Write`、`WriteFlush`、`WriteOwned`、`WriteShared`、`WriteVectored`、`WriteAllVectored`、`WriteVectoredPair`、`WriteVectoredHeadShared`、`WriteVectoredSegments`、`SendFile`、`Hijack`、`Flush`、`PauseRead`、`ResumeRead`、懒初始化 `SetAttachment` / `Attachment`、`Close`）、`HijackedConn`（`WriteVectored`、`WriteAllVectored`、`SendFile`、`SpliceTo`）、`SpliceTcp`、`CustomTransport`
+- **会话与传输层**：`StateEvent`、`MessageProcessor[T]`、`SessionPipeline[T]`、`Session`（`Write`、`WriteFlush`、`WriteOwned`、`WriteShared`、`WriteVectored*`、`SendFile`、协程本地 `AppendOut` / `WriteOutWith` / `FlushOut` / `FlushOutVectored*` / `SendFileOut` / `BufferedReadLen`、无锁 `SetUserData` / `SetRawAttachment`、`Hijack`、`Flush`、`PauseRead`、`ResumeRead`、懒初始化 `SetAttachment` / `Attachment`、`Close`）、`HijackedConn`（`WriteVectored`、`WriteAllVectored`、`SendFile`、`SpliceTo`）、`SpliceTcp`、`CustomTransport`
 - **插件与广播**：`Plugin[T]`、`HeartPlugin[T]`、`MonitorPlugin[T]`、`MonitorSnapshot`（含 `totalErrors`）、`RateLimiterPlugin[T]`、`SessionHub`（`Broadcast`、`BroadcastShared`、`BroadcastAllShared`）
-- **启动器**：`QuickServer[T]`（`WithProtocolFactory`、`WithTransportAdapter`、`Start`、`Serve`、`Shutdown`）、`QuickClient[T]`、`UdpServer[T]`、`UdpSession`、`UdpClient[T]`、`Fnv1a64`
+- **启动器**：`QuickServer[T]`（`WithDirectWrite`、`WithSessionFactory`、`WithProcessorFactory`、`WithProtocolFactory`、`WithTransportAdapter`、`Start`、`Serve`、`Shutdown`）、`QuickClient[T]`、`UdpServer[T]`、`UdpSession`、`UdpClient[T]`、`Fnv1a64`
 
 ## 性能基线（0.1.0 -> 0.2.0）
 

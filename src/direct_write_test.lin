@@ -1,0 +1,597 @@
+//! End-to-end, adversarial, and `--race` tests for `0.2.5` Fiber-Local Direct-Write Mode,
+//! `WithSessionFactory` / `WithProcessorFactory`, lock-free `Session` user/raw attachments,
+//! `AppendOut` / `WriteOutWith` / `FlushOutVectored*` / `SendFileOut`, high-water `outBufMaxRetain`
+//! shrinking, `Hijack()`, `SwitchableProtocol`, and mixed `SessionHub` broadcasts.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.crypto
+import std.fs
+import std.net
+import std.sync
+import std.testing
+import std.time
+import std.tls
+
+struct PerConnCounter {
+	decoded: I64
+	processed: I64
+	sawBuffered: Bool
+}
+
+// 1. Plain TCP Direct-Write p=16 pipelined coalescing, WithSessionFactory, BufferedReadLen,
+//    SetUserData / SetRawAttachment, and batched Monitor counters.
+@Test
+fun TestDirectWritePipelinedCoalescingAndSessionFactory(t: ^testing.Test) {
+	let baseProto = LengthFieldProtocol(4, false, 65_536)
+	let decInner = baseProto.decode
+	let encInner = baseProto.encode
+	let syscallsCh = Channel[I64].New(1)
+	let sawBufCh = Channel[Bool].New(1)
+	let userTagCh = Channel[I64].New(1)
+	let rawOkCh = Channel[Bool].New(1)
+	let perConnDone = Channel[I64].New(1)
+	let mon = MonitorPlugin[List[U8]].New()
+
+	var marker: U8 = 0x5Au8
+	let markerPtr: *U8 = unsafe &marker
+
+	var server = QuickServer[List[U8]]
+		.New(baseProto, MessageProcessor[List[U8]].FromHandler { _s, _m =>
+			{
+			}
+		})
+		.WithOptions(ServerOptions{
+			directWrite: true
+			readBufferBytes: 16_384
+			writeBatchMaxBytes: 65_536
+			outBufInitCap: 4096
+			outBufMaxRetain: 16_384
+		})
+		.WithMonitor(mon)
+		.WithSessionFactory { sess =>
+			sess.SetUserData(sess.Id() * 100 + 7)
+			sess.SetRawAttachment(.Some(markerPtr))
+			let state = box PerConnCounter{ decoded: 0; processed: 0; sawBuffered: false }
+			let proto = Protocol[List[U8]]{
+				decode: (var rb) => {
+					let res = try decInner(var rb)
+					match res {
+						.Some(_) => {
+							(*state).decoded += 1
+						}
+						.None => {}
+					}
+					.Ok(res)
+				}
+				encode: encInner
+			}
+			let proc = MessageProcessor[List[U8]]{
+				process: (s, msg) => {
+					t.Assert(s.IsDirectWrite())
+					(*state).processed += 1
+					if s.BufferedReadLen() > 0 {
+						(*state).sawBuffered = true
+					}
+					_ = s.WriteOutWith { var out =>
+						_ = encInner(msg, var out)
+					}
+				}
+				onStateEvent: (s, ev) => match ev {
+					.SessionClosed => {
+						_ = syscallsCh.TrySend(s.WriteSyscalls())
+						_ = sawBufCh.TrySend((*state).sawBuffered)
+						_ = userTagCh.TrySend(s.UserData())
+						let rawMatched = match s.RawAttachment() {
+							.Some(p) => p as USize == markerPtr as USize
+							.None => false
+						}
+						_ = rawOkCh.TrySend(rawMatched)
+						_ = perConnDone.TrySend((*state).decoded * 1000 + (*state).processed)
+					}
+					_ => {}
+				}
+			}
+			SessionPipeline[List[U8]]{ protocol: proto; processor: proc }
+		}
+
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), server.Port())
+
+	// Send 16 pipelined frames in ONE TCP write!
+	let reqWire = List[U8].New()
+	var i: I64 = 0
+	for i < 16 {
+		let msg = "pipe-frame-" + i.ToString()
+		reqWire.AppendSlice(EncodeFrame(baseProto, msg.Bytes()).AsSlice())
+		i += 1
+	}
+
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	_ = t.AssertOk(WriteAllRawTcp(var cli, reqWire.AsSlice()))
+	let echoed = t.AssertOk(ReadExactTcp(var cli, reqWire.Len()))
+	AssertBytesEqual(t, echoed.AsSlice(), reqWire.AsSlice())
+	cli.Close()
+
+	match syscallsCh.RecvTimeoutMs(3_000) {
+		.Ok(sc) => {
+			// 16 pipelined responses coalesced into 1 (or at most 2 if TCP split) syscalls!
+			t.Assert(sc >= 1 && sc <= 4, "expected coalesced direct syscalls <= 4, got " + sc.ToString())
+		}
+		_ => t.Fail("missing syscallsCh")
+	}
+	match sawBufCh.RecvTimeoutMs(2_000) {
+		.Ok(saw) => t.Assert(saw, "expected BufferedReadLen() > 0 during p=16 pipelined burst")
+		_ => t.Fail("missing sawBufCh")
+	}
+	match userTagCh.RecvTimeoutMs(2_000) {
+		.Ok(tag) => t.Equal(tag, 107)
+		_ => t.Fail("missing userTagCh")
+	}
+	match rawOkCh.RecvTimeoutMs(2_000) {
+		.Ok(ok) => t.Assert(ok, "RawAttachment pointer mismatch")
+		_ => t.Fail("missing rawOkCh")
+	}
+	match perConnDone.RecvTimeoutMs(2_000) {
+		.Ok(code) => t.Equal(code, 16016)
+		_ => t.Fail("missing perConnDone")
+	}
+
+	let snap = mon.Snapshot()
+	t.Equal(snap.messagesIn, 16)
+	t.Equal(snap.messagesOut, 16)
+	t.Equal(snap.bytesOut, reqWire.Len())
+	server.Shutdown()
+}
+
+// 2. High-water outBufMaxRetain shrink, FlushOutVectored / FlushOutVectoredSlices (1..6 tails),
+//    large AppendOut vectored bypass, and SendFileOut across Plain TCP + TLS 1.3 + CustomTransport.
+@Test
+fun TestDirectWriteVectoredShrinkAndSendFileOut(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let filePath = tmpDir + "/direct_sendfile.bin"
+	let fileBody = MakeDeterministicPattern(12_345, 29u8)
+	_ = t.AssertOk(fs.WriteBytes(filePath, fileBody.AsSlice()))
+	defer {
+		_ = fs.Remove(filePath)
+	}
+
+	let capAfterBig = Channel[I64].New(1)
+	let capAfterLargeAppend = Channel[I64].New(1)
+	let proto = LineProtocol(256)
+
+	var srv = QuickServer[String].New(proto, MessageProcessor[String].FromHandler { s, line =>
+		if line == "BIG" {
+			_ = s.WriteOutWith { var out =>
+				var k: I64 = 0
+				for k < 4096 {
+					out.Push(b'B')
+					k += 1
+				}
+			}
+			_ = s.FlushOut()
+			_ = capAfterBig.TrySend(s.OutBufCap())
+		} else if line == "LARGE_APPEND" {
+			_ = s.AppendOut(b"HDR:")
+			let big = MakeDeterministicPattern(3000, 11u8)
+			_ = s.AppendOut(big.AsSlice())
+			_ = capAfterLargeAppend.TrySend(s.OutBufCap())
+		} else if line == "VEC2" {
+			_ = s.AppendOut(b"H1|")
+			let parts2: Array[Slice[U8], 2] = [b"P1|", b"P2\n"]
+			_ = s.FlushOutVectoredSlices(parts2.AsSlice())
+		} else if line == "VEC6" {
+			_ = s.AppendOut(b"H0|")
+			let parts6: Array[Slice[U8], 6] = [b"1|", b"2|", b"3|", b"4|", b"5|", b"6\n"]
+			_ = s.FlushOutVectoredSlices(parts6.AsSlice())
+		} else if line == "FILE" {
+			_ = s.AppendOut(b"FILEHDR:")
+			_ = s.SendFileOut(filePath, 1000, 5000)
+		} else if line == "CLOSE" {
+			_ = s.AppendOut(b"BYE-GRACEFUL\n")
+			s.Close(false)
+		}
+	}).WithOptions(ServerOptions{
+		directWrite: true
+		writeBatchMaxBytes: 2048
+		outBufInitCap: 256
+		outBufMaxRetain: 1024
+	})
+
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+
+	// BIG -> high-water shrink
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"BIG\n"))
+	let gotBig = t.AssertOk(ReadExactTcp(var cli, 4096))
+	t.Equal(gotBig.Len(), 4096)
+	t.Equal(gotBig[0], b'B')
+	t.Equal(gotBig[4095], b'B')
+	match capAfterBig.RecvTimeoutMs(2_000) {
+		.Ok(c) => t.Assert(c <= 1024, "expected outBuf cap to shrink <= 1024, got " + c.ToString())
+		_ => t.Fail("missing capAfterBig")
+	}
+
+	// LARGE_APPEND -> bypasses outBuf growth
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"LARGE_APPEND\n"))
+	let gotLarge = t.AssertOk(ReadExactTcp(var cli, 3004))
+	t.Equal(String.FromBytes(gotLarge.AsSlice()[0..4]), "HDR:")
+	let wantLarge = MakeDeterministicPattern(3000, 11u8)
+	AssertBytesEqual(t, gotLarge.AsSlice()[4..3004], wantLarge.AsSlice())
+	match capAfterLargeAppend.RecvTimeoutMs(2_000) {
+		.Ok(c) => t.Assert(c <= 1024, "expected outBuf cap to stay <= 1024 on large AppendOut, got " + c.ToString())
+		_ => t.Fail("missing capAfterLargeAppend")
+	}
+
+	// VEC2 & VEC6
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"VEC2\nVEC6\n"))
+	let gotVec2 = t.AssertOk(ReadExactTcp(var cli, 9))
+	t.Equal(String.FromBytes(gotVec2.AsSlice()), "H1|P1|P2\n")
+	let gotVec6 = t.AssertOk(ReadExactTcp(var cli, 15))
+	t.Equal(String.FromBytes(gotVec6.AsSlice()), "H0|1|2|3|4|5|6\n")
+
+	// FILE (header in outBuf + SendFileOut range)
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"FILE\n"))
+	let gotFile = t.AssertOk(ReadExactTcp(var cli, 8 + 5000))
+	t.Equal(String.FromBytes(gotFile.AsSlice()[0..8]), "FILEHDR:")
+	AssertBytesEqual(t, gotFile.AsSlice()[8..5008], fileBody.AsSlice()[1000..6000])
+
+	// CLOSE (graceful Close(false) must flush buffered outBuf before closing TCP!)
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"CLOSE\n"))
+	let gotBye = t.AssertOk(ReadExactTcp(var cli, 13))
+	t.Equal(String.FromBytes(gotBye.AsSlice()), "BYE-GRACEFUL\n")
+	let eofBuf = List[U8].New()
+	let eofRes = cli.Read(eofBuf, 16)
+	match eofRes {
+		.Ok(n) => t.Equal(n, 0)
+		.Err(_) => {}
+	}
+	cli.Close()
+	srv.Shutdown()
+
+	// Also verify Direct-Write over TLS 1.3 (AppendOut + FlushOutVectored + SendFileOut).
+	var seed: Array[U8, 32] = Array.Zero()
+	seed[0] = 0x42u8
+	seed[31] = 0x24u8
+	let certDer = BuildSelfSignedEd25519CertDer(seed)
+	let cert = t.AssertOk(crypto.X509Cert.ParseDer(certDer.AsSlice()))
+	let srvTlsCfg = tls.ServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
+	var tlsSrv = QuickServer[String]
+		.New(proto, MessageProcessor[String].FromHandler { s, line =>
+			if line == "TLS_VEC" {
+				_ = s.AppendOut(b"TLS-HEAD:")
+				_ = s.FlushOutVectored(b"TLS-BODY\n")
+			} else if line == "TLS_FILE" {
+				_ = s.AppendOut(b"TF:")
+				_ = s.SendFileOut(filePath, 0, 1024)
+			}
+		})
+		.WithDirectWrite(true)
+		.WithTls(srvTlsCfg)
+
+	_ = t.AssertOk(tlsSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(tlsSrv.Start())
+	let tlsTcp = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), tlsSrv.Port())))
+	let cliTlsCfg = tls.Config{
+		serverName: "localhost"
+		alpn: []
+		customRoots: [cert]
+		insecureSkipVerify: false
+	}
+	var tlsCli = t.AssertOk(tls.Stream.ConnectWith(tlsTcp, cliTlsCfg))
+	_ = t.AssertOk(WriteAllRawTls(var tlsCli, b"TLS_VEC\nTLS_FILE\n"))
+	let gotTlsVec = t.AssertOk(ReadExactTls(var tlsCli, 18))
+	t.Equal(String.FromBytes(gotTlsVec.AsSlice()), "TLS-HEAD:TLS-BODY\n")
+	let gotTlsFile = t.AssertOk(ReadExactTls(var tlsCli, 3 + 1024))
+	t.Equal(String.FromBytes(gotTlsFile.AsSlice()[0..3]), "TF:")
+	AssertBytesEqual(t, gotTlsFile.AsSlice()[3..1027], fileBody.AsSlice()[0..1024])
+	tlsCli.Close()
+	tlsSrv.Shutdown()
+
+	// Also verify Direct-Write over CustomTransport (with writeVectored hook!).
+	let vectoredCalls = box atomic.I64.New(0)
+	var customSrv = QuickServer[String]
+		.New(proto, MessageProcessor[String].FromHandler { s, line =>
+			if line == "CT_VEC" {
+				_ = s.AppendOut(b"CT-H:")
+				_ = s.FlushOutVectored(b"CT-B\n")
+			}
+		})
+		.WithDirectWrite(true)
+		.WithTransportAdapter { tcp =>
+			let tBox = box tcp
+			.Ok(CustomTransport{
+				readInto: (buf, maxChunk) => match (*tBox).Read(buf, maxChunk) {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(if e.kind == .TimedOut {
+						SocketError.New(.Timeout, e.message)
+					} else {
+						SocketError.New(.Io, e.message)
+					})
+				}
+				writeAll: (data) => WriteAllRawTcp(var *tBox, data)
+				setReadTimeoutMs: (ms) => { (*tBox).SetReadTimeout(time.Duration.FromMillis(ms)) }
+				close: () => (*tBox).Close()
+				writeVectored: .Some(bufs => {
+					_ = (*vectoredCalls).FetchAdd(1)
+					WriteAllVectoredTcp(var *tBox, bufs)
+				})
+			})
+		}
+
+	_ = t.AssertOk(customSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(customSrv.Start())
+	var ctCli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), customSrv.Port())))
+	_ = t.AssertOk(WriteAllRawTcp(var ctCli, b"CT_VEC\n"))
+	let gotCt = t.AssertOk(ReadExactTcp(var ctCli, 10))
+	t.Equal(String.FromBytes(gotCt.AsSlice()), "CT-H:CT-B\n")
+	t.Assert((*vectoredCalls).Load() >= 1, "expected CustomTransport.writeVectored to be invoked")
+	ctCli.Close()
+	customSrv.Shutdown()
+}
+
+// 3. Direct-Write Hijack (in-callback + external), SwitchableProtocol pipelined upgrade,
+//    synchronous in-callback Flush, and ReadIdle on WithProcessorFactory.
+@Test
+fun TestDirectWriteHijackUpgradeFlushAndProcessorFactoryIdle(t: ^testing.Test) {
+	// Part A: In-callback Hijack in Direct-Write mode drains buffered AppendOut before handoff!
+	let hijackedCh = Channel[HijackedConn].New(1)
+	let hijackedEv = Channel[Bool].New(1)
+	var hjSrv = QuickServer[String].New(LineProtocol(256), MessageProcessor[String]{
+		process: (s, line) => {
+			if line == "HIJACK" {
+				_ = s.AppendOut(b"101-DIRECT\n")
+				var sm = s
+				if let .Ok(hc) = sm.Hijack() {
+					_ = hijackedCh.TrySend(hc)
+				}
+			}
+		}
+		onStateEvent: (_s, ev) => match ev {
+			.SessionHijacked => {
+				_ = hijackedEv.TrySend(true)
+			}
+			_ => {}
+		}
+	}).WithDirectWrite(true)
+	_ = t.AssertOk(hjSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(hjSrv.Start())
+
+	var hjCli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), hjSrv.Port())))
+	_ = t.AssertOk(WriteAllRawTcp(var hjCli, b"HIJACK\nRAW-TAIL"))
+	let ack101 = t.AssertOk(ReadExactTcp(var hjCli, 11))
+	t.Equal(String.FromBytes(ack101.AsSlice()), "101-DIRECT\n")
+	match hijackedEv.RecvTimeoutMs(2_000) {
+		.Ok(ok) => t.Assert(ok)
+		_ => t.Fail("expected SessionHijacked event in direct-write mode")
+	}
+	match hijackedCh.RecvTimeoutMs(2_000) {
+		.Ok(hc) => match hc {
+			.Plain(tcp, tail) => {
+				var tStream = tcp
+				// tail may contain part or all of "RAW-TAIL"; read remainder if needed.
+				let full = List[U8].New()
+				full.AppendSlice(tail.AsSlice())
+				if full.Len() < 8 {
+					let rest = t.AssertOk(ReadExactTcp(var tStream, 8 - full.Len()))
+					full.AppendSlice(rest.AsSlice())
+				}
+				t.Equal(String.FromBytes(full.AsSlice()), "RAW-TAIL")
+				_ = t.AssertOk(WriteAllRawTcp(var tStream, b"POST-HJ"))
+				let gotPost = t.AssertOk(ReadExactTcp(var hjCli, 7))
+				t.Equal(String.FromBytes(gotPost.AsSlice()), "POST-HJ")
+				tStream.Close()
+			}
+			_ => t.Fail("expected Plain HijackedConn")
+		}
+		_ => t.Fail("missing hijacked conn")
+	}
+	hjCli.Close()
+	hjSrv.Shutdown()
+
+	// Part B: Direct-Write SwitchableProtocol pipelined upgrade + in-callback Flush(1000) (must not deadlock!).
+	let httpProto = HttpUpgradeHeadProtocol(4096)
+	let wsProto = PostUpgradeBinaryProtocol(65_536)
+	let binProto = LengthFieldProtocol(4, false, 65_536)
+	let resp101 = BuildHttp101Response()
+
+	var upSrv = QuickServer[HttpWsMsg]
+		.New(httpProto, MessageProcessor[HttpWsMsg].FromHandler { _s, _m =>
+			{
+			}
+		})
+		.WithDirectWrite(true)
+		.WithSessionFactory { _s =>
+			let sw = SwitchableProtocol[HttpWsMsg].New(httpProto)
+			let proc = MessageProcessor[HttpWsMsg]{
+				process: (sess, msg) => match msg {
+					.HttpUpgrade(_) => {
+						_ = sess.AppendOut(resp101.Bytes())
+						_ = sess.Flush(1_000)
+						sw.Switch(wsProto)
+					}
+					.WsFrame(payload) => {
+						_ = sess.WriteOutWith { var out =>
+							_ = binProto.encode(payload, var out)
+						}
+					}
+				}
+				onStateEvent: (_sess, _ev) => {}
+			}
+			SessionPipeline[HttpWsMsg]{ protocol: sw.AsProtocol(); processor: proc }
+		}
+	_ = t.AssertOk(upSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(upSrv.Start())
+	var upCli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), upSrv.Port())))
+	let upReq = List[U8].New()
+	upReq.AppendSlice(BuildHttpUpgradeRequest().Bytes())
+	upReq.AppendSlice(EncodeFrame(binProto, b"DW-WS-1").AsSlice())
+	upReq.AppendSlice(EncodeFrame(binProto, b"DW-WS-2").AsSlice())
+	_ = t.AssertOk(WriteAllRawTcp(var upCli, upReq.AsSlice()))
+	let got101 = t.AssertOk(ReadExactTcp(var upCli, resp101.Len()))
+	t.Equal(String.FromBytes(got101.AsSlice()), resp101)
+	let want1 = EncodeFrame(binProto, b"DW-WS-1")
+	let want2 = EncodeFrame(binProto, b"DW-WS-2")
+	let gotWs = t.AssertOk(ReadExactTcp(var upCli, want1.Len() + want2.Len()))
+	AssertBytesEqual(t, gotWs.AsSlice()[0..want1.Len()], want1.AsSlice())
+	AssertBytesEqual(t, gotWs.AsSlice()[want1.Len()..want1.Len() + want2.Len()], want2.AsSlice())
+	upCli.Close()
+	upSrv.Shutdown()
+
+	// Part C: WithProcessorFactory delivers ReadIdle to the per-session processor!
+	let idleFired = Channel[I64].New(1)
+	var idleSrv = QuickServer[String]
+		.New(LineProtocol(128), MessageProcessor[String].FromHandler { _s, _m =>
+			{
+			}
+		})
+		.WithOptions(ServerOptions{ directWrite: true; readIdleMs: 40; idleScanMs: 15 })
+		.WithProcessorFactory { s =>
+			let myId = s.Id()
+			MessageProcessor[String]{
+				process: (_sess, _line) => {}
+				onStateEvent: (sess, ev) => match ev {
+					.ReadIdle => {
+						_ = idleFired.TrySend(myId)
+						sess.Close(false)
+					}
+					_ => {}
+				}
+			}
+		}
+	_ = t.AssertOk(idleSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(idleSrv.Start())
+	var idleCli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), idleSrv.Port())))
+	match idleFired.RecvTimeoutMs(2_000) {
+		.Ok(id) => t.Equal(id, 1)
+		_ => t.Fail("expected ReadIdle on WithProcessorFactory")
+	}
+	idleCli.Close()
+	idleSrv.Shutdown()
+}
+
+// 4. 16-coroutine concurrent pipelined Direct-Write + mixed external SessionHub.BroadcastShared under --race!
+@Test
+fun TestDirectWrite16CoroutinePipelinedAndHubBroadcastRace(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 16_384)
+	let enc = proto.encode
+	let hub = SessionHub.New()
+	let joined = box atomic.I64.New(0)
+	let serverEchoes = box atomic.I64.New(0)
+
+	var srv = QuickServer[List[U8]]
+		.New(proto, MessageProcessor[List[U8]]{
+			process: (s, msg) => {
+				_ = (*serverEchoes).FetchAdd(1)
+				_ = s.WriteOutWith { var out =>
+					_ = enc(msg, var out)
+				}
+			}
+			onStateEvent: (s, ev) => match ev {
+				.NewSession => {
+					hub.Join("direct-room", s)
+					_ = (*joined).FetchAdd(1)
+				}
+				_ => {}
+			}
+		})
+		.WithDirectWrite(true)
+		.WithHub(hub)
+
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())
+
+	// Phase 1: 16 concurrent connections × 32 pipelined frames each (512 frames total).
+	let wg = sync.WaitGroup.New()
+	let okFrames = box atomic.I64.New(0)
+	var ci: I64 = 0
+	for ci < 16 {
+		let wid = ci
+		wg.Add(1)
+		_ = spawn {
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var c = c0
+				let burst = List[U8].New()
+				var j: I64 = 0
+				for j < 32 {
+					let payload = "dw-" + wid.ToString() + "-" + j.ToString()
+					burst.AppendSlice(EncodeFrame(proto, payload.Bytes()).AsSlice())
+					j += 1
+				}
+				_ = WriteAllRawTcp(var c, burst.AsSlice())
+				if let .Ok(got) = ReadExactTcp(var c, burst.Len()) {
+					if got.Len() == burst.Len() {
+						var same = true
+						var k: I64 = 0
+						for k < got.Len() {
+							if got[k] != burst[k] {
+								same = false
+								break
+							}
+							k += 1
+						}
+						if same {
+							_ = (*okFrames).FetchAdd(32)
+						}
+					}
+				}
+				c.Close()
+			}
+			wg.Done()
+		}
+		ci += 1
+	}
+	wg.Wait()
+	t.Equal((*okFrames).Load(), 512)
+	t.Equal((*serverEchoes).Load(), 512)
+
+	// Phase 2: Mixed direct-write + external SessionHub.BroadcastShared on 8 live connections under --race!
+	let bcExpected = box atomic.I64.New(0)
+	let bcGot = box atomic.I64.New(0)
+	let bcClients = List[QuickClient[List[U8]]].New()
+	let srvAddrStr = "127.0.0.1:" + srv.Port().ToString()
+	let baseJoined = (*joined).Load()
+	var bi: I64 = 0
+	for bi < 8 {
+		var c = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler { _s, msg =>
+			if String.FromBytes(msg.AsSlice()) == "HUB-PUSH" {
+				_ = (*bcGot).FetchAdd(1)
+			}
+		})
+		_ = t.AssertOk(c.Connect(srvAddrStr))
+		bcClients.Push(c)
+		bi += 1
+	}
+	var waitJ: I64 = 0
+	for (*joined).Load() < baseJoined + 8 && waitJ < 200 {
+		time.SleepMillis(10)
+		waitJ += 1
+	}
+	t.Equal((*joined).Load(), baseJoined + 8)
+
+	var bcWire = EncodeFrame(proto, b"HUB-PUSH")
+	let sharedPush = SharedBytes.FromOwned(var bcWire)
+	let sent = hub.BroadcastShared("direct-room", sharedPush)
+	_ = (*bcExpected).FetchAdd(sent)
+	t.Equal(sent, 8)
+
+	var waitBc: I64 = 0
+	for (*bcGot).Load() < 8 && waitBc < 200 {
+		time.SleepMillis(10)
+		waitBc += 1
+	}
+	t.Equal((*bcGot).Load(), 8)
+
+	bi = 0
+	for bi < bcClients.Len() {
+		var c = bcClients[bi]
+		c.Close()
+		bi += 1
+	}
+	srv.Shutdown()
+}

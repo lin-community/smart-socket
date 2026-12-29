@@ -136,6 +136,14 @@ pub struct ServerOptions {
 	pub backpressure: BackpressurePolicy = .Block
 	pub noDelay: Bool = true
 	pub tlsServer: ?tls.ServerConfig = .None
+	/// Opt-in fiber-local direct-write mode: runs a single I/O fiber per connection with a
+	/// coalesced `outBuf` and zero write-queue channel hops on `Session.AppendOut`/`FlushOut*`.
+	pub directWrite: Bool = false
+	/// Initial capacity in bytes of the fiber-local direct-write buffer (`0` uses `4096`).
+	pub outBufInitCap: I64 = 4096
+	/// High-water retain ceiling in bytes for the fiber-local direct-write buffer (`0` uses `65_536`).
+	/// After flushing, buffers whose capacity exceeds `outBufMaxRetain` shrink back to `outBufInitCap`.
+	pub outBufMaxRetain: I64 = 65_536
 }
 
 def ServerOptions {
@@ -158,6 +166,9 @@ def ServerOptions {
 		}
 		if self.readIdleMs < 0 || self.writeIdleMs < 0 || self.idleScanMs < 0 {
 			return .Err(SocketError.New(.InvalidConfig, "idle timeouts must be >= 0"))
+		}
+		if self.outBufInitCap < 0 || self.outBufMaxRetain < 0 {
+			return .Err(SocketError.New(.InvalidConfig, "outBufInitCap and outBufMaxRetain must be >= 0"))
 		}
 		.Ok(.())
 	}

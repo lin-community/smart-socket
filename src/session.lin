@@ -194,8 +194,24 @@ def HijackedConn {
 
 enum HijackTransport {
 	Plain(net.TcpStream, Channel[Bool])
+	DirectPlain(net.TcpStream)
 	Tls(^tls.Stream[net.TcpStream])
 	Custom(CustomTransport)
+}
+
+enum DirectTransport {
+	Plain(net.TcpStream)
+	Tls(^tls.Stream[net.TcpStream])
+	Custom(CustomTransport)
+}
+
+struct DirectOutState {
+	transport: DirectTransport
+	outBuf: List[U8]
+	initCap: I64
+	flushThreshold: I64
+	maxRetain: I64
+	pendingMsgs: I64
 }
 
 struct HijackSlot {
@@ -231,6 +247,7 @@ struct SessionState {
 	id: I64
 	remoteAddr: String
 	isTls: Bool
+	directWrite: Bool
 	closed: atomic.Bool
 	closing: atomic.Bool
 	hijacked: atomic.Bool
@@ -243,6 +260,13 @@ struct SessionState {
 	wb: WriteBuffer
 	tcp: ?net.TcpStream
 	attachments: Mutex[?Map[String, String]]
+	userData: atomic.I64
+	rawAttachment: atomic.Ptr[U8]
+	hasAsyncWrites: atomic.Bool
+	callbackActive: atomic.Bool
+	directReady: atomic.Bool
+	directOut: ?^DirectOutState
+	readBufRef: ?^ReadBuffer
 	counters: ?^MonitorCounters
 	hijackMu: Mutex[HijackSlot]
 	handoffCh: Channel[HijackedConn ! SocketError]
@@ -265,10 +289,12 @@ def Session {
 	) -> Session {
 		let now = NowMs()
 		let wb = WriteBuffer.New(opts.writeQueueCap, opts.writeBatchMaxBytes, opts.backpressure)
+		let nullRaw: atomic.Ptr[U8] = atomic.Ptr.Null()
 		let st = box SessionState{
 			id: id
 			remoteAddr: remoteAddr
 			isTls: isTls
+			directWrite: opts.directWrite
 			closed: atomic.Bool.New(false)
 			closing: atomic.Bool.New(false)
 			hijacked: atomic.Bool.New(false)
@@ -281,6 +307,13 @@ def Session {
 			wb: wb
 			tcp: tcp
 			attachments: Mutex[?Map[String, String]].New(.None)
+			userData: atomic.I64.New(0)
+			rawAttachment: nullRaw
+			hasAsyncWrites: atomic.Bool.New(false)
+			callbackActive: atomic.Bool.New(false)
+			directReady: atomic.Bool.New(false)
+			directOut: .None
+			readBufRef: .None
 			counters: counters
 			hijackMu: Mutex[HijackSlot].New(HijackSlot{
 				attached: false
@@ -345,7 +378,7 @@ def Session {
 			}
 			(*slot).claimed = true
 			(*st).hijacked.Store(true)
-			if (*slot).inCallback {
+			if (*slot).inCallback || ((*st).directWrite && (*st).callbackActive.Load()) {
 				match (*slot).transport {
 					.Some(tr) => {
 						let tail = match (*slot).readBufPtr {
@@ -402,6 +435,9 @@ def Session {
 	fun HandleWriteResult(self, res: Unit ! SocketError) -> Unit ! SocketError {
 		match res {
 			.Ok(_) => {
+				if (*self.state).directWrite {
+					(*self.state).hasAsyncWrites.Store(true)
+				}
 				(*self.state).lastWriteMs.Store(NowMs())
 				(*self.state).writeIdleFired.Store(false)
 				match (*self.state).counters {
@@ -532,11 +568,28 @@ def Session {
 	/// Waits (zero polling) until all currently queued outbound writes have been flushed
 	/// to the underlying transport, or until `timeoutMs` expires.
 	pub fun Flush(self, timeoutMs: I64) -> Unit ! SocketError {
-		if (*self.state).closed.Load() || (*self.state).hijacked.Load() {
+		let st = self.state
+		if (*st).closed.Load() || (*st).hijacked.Load() {
 			return .Err(SocketError.New(.Closed, "session is closed"))
 		}
+		if (*st).directWrite && (*st).directReady.Load() && (*st).callbackActive.Load() {
+			if let .Some(d) = (*st).directOut {
+				try FlushDirectOut(st, d)
+				if (*st).hasAsyncWrites.Load() {
+					var tmpBatch = List[U8].New()
+					var tmpCarry: ?WriteItem = .None
+					if !DrainAsyncWritesOnDirect(st, d, var tmpBatch, var tmpCarry) {
+						return .Err(SocketError.New(.Io, "direct write drain failed during flush"))
+					}
+				}
+				return .Ok(.())
+			}
+		}
 		let ack = Channel[Bool].New(1)
-		try (*self.state).wb.EnqueueFlushAck(ack)
+		try (*st).wb.EnqueueFlushAck(ack)
+		if (*st).directWrite {
+			(*st).hasAsyncWrites.Store(true)
+		}
 		let waitMs = if timeoutMs > 0 { timeoutMs } else { 5_000 }
 		match ack.RecvTimeoutMs(waitMs) {
 			.Ok(ok) => if ok {
@@ -547,6 +600,232 @@ def Session {
 			.Empty => .Err(SocketError.New(.Timeout, "session flush timed out"))
 			.Closed => .Err(SocketError.New(.Closed, "flush ack channel closed"))
 		}
+	}
+
+	/// Returns `true` if this session is running in fiber-local direct-write mode (`ServerOptions.directWrite`).
+	@NoGC
+	pub fun IsDirectWrite(self) -> Bool {
+		(*self.state).directWrite
+	}
+
+	/// Returns the number of bytes currently coalesced inside the fiber-local direct-write buffer (`0` in async mode).
+	@NoGC
+	pub fun OutBufLen(self) -> I64 {
+		let st = self.state
+		if !(*st).directReady.Load() || (*st).closed.Load() || (*st).hijacked.Load() {
+			return 0
+		}
+		match (*st).directOut {
+			.Some(d) => (*d).outBuf.Len()
+			.None => 0
+		}
+	}
+
+	/// Returns the current backing capacity of the fiber-local direct-write buffer (`0` in async mode).
+	@NoGC
+	pub fun OutBufCap(self) -> I64 {
+		let st = self.state
+		if !(*st).directReady.Load() || (*st).closed.Load() || (*st).hijacked.Load() {
+			return 0
+		}
+		match (*st).directOut {
+			.Some(d) => (*d).outBuf.Cap()
+			.None => 0
+		}
+	}
+
+	/// Returns the number of unread pipelined bytes currently buffered in this session's `ReadBuffer` (`@NoGC`).
+	///
+	/// Intended for use inside `MessageProcessor.process` callbacks so handlers can coalesce pipelined
+	/// responses while `BufferedReadLen() > 0` and flush immediately when drained.
+	@NoGC
+	pub fun BufferedReadLen(self) -> I64 {
+		let st = self.state
+		if !(*st).directReady.Load() || (*st).closed.Load() || (*st).hijacked.Load() {
+			return 0
+		}
+		match (*st).readBufRef {
+			.Some(rb) => (*rb).ReadableLen()
+			.None => 0
+		}
+	}
+
+	/// Appends `data` directly to the fiber-local coalesced `outBuf` (zero locks, zero channel hops,
+	/// zero per-message heap copies) when `ServerOptions.directWrite` is enabled.
+	///
+	/// Automatically flushes via zero-copy vectored I/O if `outBuf.Len() + data.Len() >= writeBatchMaxBytes`,
+	/// avoiding copying large payloads into `outBuf`. Must be called on the session's I/O fiber
+	/// (inside `Protocol.decode`, `MessageProcessor.process`, or session-fiber `onStateEvent`).
+	/// Falls back cleanly to `Session.Write` when `directWrite == false`.
+	pub fun AppendOut(self, data: Slice[U8]) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if !(*st).directWrite || !(*st).directReady.Load() {
+			return self.Write(data)
+		}
+		let d = match (*st).directOut {
+			.Some(ptr) => ptr
+			.None => return self.Write(data)
+		}
+		let n = data.Len()
+		if n == 0 {
+			return .Ok(.())
+		}
+		if (*d).outBuf.Len() + n >= (*d).flushThreshold {
+			return FlushDirectOutVectored(st, d, data)
+		}
+		if (*d).outBuf.Cap() == 0 {
+			(*d).outBuf = List[U8].WithCapacity((*d).initCap)
+		}
+		(*d).outBuf.AppendSlice(data)
+		(*d).pendingMsgs += 1
+		.Ok(.())
+	}
+
+	/// Encodes directly into the fiber-local `outBuf` via `writer` with zero intermediate buffer
+	/// allocation and zero copy when `directWrite` is enabled (falls back to `WriteOwned` otherwise).
+	pub fun WriteOutWith(self, writer: (var List[U8]) -> Unit) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if !(*st).directWrite || !(*st).directReady.Load() {
+			var tmp = List[U8].WithCapacity(256)
+			writer(var tmp)
+			if tmp.Len() > 0 {
+				return self.WriteOwned(var tmp)
+			}
+			return .Ok(.())
+		}
+		let d = match (*st).directOut {
+			.Some(ptr) => ptr
+			.None => {
+				var tmp = List[U8].WithCapacity(256)
+				writer(var tmp)
+				if tmp.Len() > 0 {
+					return self.WriteOwned(var tmp)
+				}
+				return .Ok(.())
+			}
+		}
+		if (*d).outBuf.Cap() == 0 {
+			(*d).outBuf = List[U8].WithCapacity((*d).initCap)
+		}
+		writer(var (*d).outBuf)
+		(*d).pendingMsgs += 1
+		if (*d).outBuf.Len() >= (*d).flushThreshold {
+			return FlushDirectOut(st, d)
+		}
+		.Ok(.())
+	}
+
+	/// Immediately flushes the fiber-local `outBuf` directly to the transport and shrinks capacity back
+	/// to `outBufInitCap` if it exceeded `outBufMaxRetain`. Falls back to `Flush(5_000)` in async mode.
+	pub fun FlushOut(self) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if !(*st).directWrite || !(*st).directReady.Load() {
+			return self.Flush(5_000)
+		}
+		match (*st).directOut {
+			.Some(d) => FlushDirectOut(st, d)
+			.None => self.Flush(5_000)
+		}
+	}
+
+	/// Flushes any buffered `outBuf` bytes followed by `tail` in a single zero-copy vectored write
+	/// (`TcpStream.WriteAllVectored` on TCP, sequential zero-concat fallback on TLS/`CustomTransport`),
+	/// then clears and shrinks `outBuf` if above `outBufMaxRetain`.
+	///
+	/// Ideal for HTTP/RPC responses where headers are built in `outBuf` and a body/`SharedBytes` slice
+	/// is appended without copying into `outBuf`. Falls back to `WriteFlush(tail)` in async mode.
+	pub fun FlushOutVectored(self, tail: Slice[U8]) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if !(*st).directWrite || !(*st).directReady.Load() {
+			if tail.Len() == 0 {
+				return self.Flush(5_000)
+			}
+			return self.WriteFlush(tail)
+		}
+		match (*st).directOut {
+			.Some(d) => FlushDirectOutVectored(st, d, tail)
+			.None => self.WriteFlush(tail)
+		}
+	}
+
+	/// Flushes any buffered `outBuf` bytes followed by all non-empty slices in `tails` in a single
+	/// zero-copy vectored write (`WriteAllVectored` on TCP), then clears and shrinks `outBuf` if oversized.
+	pub fun FlushOutVectoredSlices(self, tails: Slice[Slice[U8]]) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if !(*st).directWrite || !(*st).directReady.Load() {
+			return self.WriteAllVectored(tails)
+		}
+		match (*st).directOut {
+			.Some(d) => FlushDirectOutVectoredSlices(st, d, tails)
+			.None => self.WriteAllVectored(tails)
+		}
+	}
+
+	/// Flushes any buffered `outBuf` bytes and directly transfers up to `count` bytes (`< 0` = until EOF)
+	/// from `path` at `offset` via kernel zero-copy `SendFile` (or chunked TLS/custom fallback) in
+	/// `directWrite` mode, or falls back to `Session.SendFile` in async mode.
+	pub fun SendFileOut(self, path: String, offset: I64, count: I64) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if !(*st).directWrite || !(*st).directReady.Load() {
+			return self.SendFile(path, offset, count)
+		}
+		if path.Len() == 0 {
+			return .Err(SocketError.New(.InvalidInput, "sendfile path is empty"))
+		}
+		if offset < 0 {
+			return .Err(SocketError.New(.InvalidInput, "sendfile offset must be >= 0"))
+		}
+		let d = match (*st).directOut {
+			.Some(ptr) => ptr
+			.None => return self.SendFile(path, offset, count)
+		}
+		try FlushDirectOut(st, d)
+		if count == 0 {
+			return .Ok(.())
+		}
+		SendFileDirect(st, d, path, offset, count)
+	}
+
+	/// Stores a lock-free 64-bit integer user tag directly on this session (`@NoGC`, zero locks, zero allocs).
+	@NoGC
+	pub fun SetUserData(self, val: I64) {
+		(*self.state).userData.Store(val)
+	}
+
+	/// Loads the lock-free 64-bit integer user tag stored on this session (`0` by default, `@NoGC`).
+	@NoGC
+	pub fun UserData(self) -> I64 {
+		(*self.state).userData.Load()
+	}
+
+	/// Stores a lock-free unmanaged raw pointer attachment on this session (`@NoGC`, zero locks, zero allocs).
+	@NoGC
+	pub fun SetRawAttachment(self, ptr: ?*U8) {
+		(*self.state).rawAttachment.Store(ptr)
+	}
+
+	/// Loads the lock-free unmanaged raw pointer attachment stored on this session (`.None` by default, `@NoGC`).
+	@NoGC
+	pub fun RawAttachment(self) -> ?*U8 {
+		(*self.state).rawAttachment.Load()
 	}
 
 	/// Pauses decoding and delivery of inbound messages for flow control.
@@ -723,6 +1002,19 @@ fun AttachHijackSession(st: ^SessionState) -> Bool {
 	}
 }
 
+fun AttachDirectHijackSession(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBuffer) -> Bool {
+	(*st).hijackMu.With { slot =>
+		if (*slot).terminated || (*st).closed.Load() {
+			false
+		} else {
+			(*slot).attached = true
+			(*slot).transport = .Some(tr)
+			(*slot).readBufPtr = .Some(readBuf)
+			true
+		}
+	}
+}
+
 fun EnterHijackCallback(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBuffer) -> Bool {
 	(*st).hijackMu.With { slot =>
 		if (*slot).claimed || (*slot).terminated || (*st).closed.Load() {
@@ -834,5 +1126,100 @@ fun DeliverDecodedMessages[T](
 			}
 		}
 	}
+	true
+}
+
+fun FlushBatchedMessagesIn(st: ^SessionState, count: I64) {
+	if count > 0 {
+		match (*st).counters {
+			.Some(c) => {
+				_ = (*c).messagesIn.FetchAdd(count)
+			}
+			.None => {}
+		}
+	}
+}
+
+/// Zero-mutex per-message decode/dispatch loop used by fiber-local direct-write sessions.
+///
+/// Eliminates the two `hijackMu` acquisitions per decoded frame and batches `messagesIn`
+/// atomic counter updates once per read burst while preserving full `Hijack()`, `PauseRead()`,
+/// `Plugin[T]`, and `DecodeError` semantics.
+fun DeliverDecodedMessagesDirect[T](
+	session: Session,
+	readBuf: ^ReadBuffer,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T],
+) -> Bool {
+	let st = session.state
+	let decFn = protocol.decode
+	let procFn = processor.process
+	let hasPlugins = plugins.Len() > 0
+	var localMsgsIn: I64 = 0
+	for true {
+		if (*st).paused.Load() {
+			FlushBatchedMessagesIn(st, localMsgsIn)
+			return true
+		}
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			FlushBatchedMessagesIn(st, localMsgsIn)
+			return false
+		}
+		match decFn(var *readBuf) {
+			.Ok(optMsg) => match optMsg {
+				.Some(msg) => {
+					localMsgsIn += 1
+					(*st).callbackActive.Store(true)
+					var allow = true
+					if hasPlugins {
+						var pi: I64 = 0
+						for pi < plugins.Len() {
+							let pre = plugins[pi].preProcess
+							if !pre(session, msg) {
+								allow = false
+								break
+							}
+							if (*st).hijacked.Load() {
+								allow = false
+								break
+							}
+							pi += 1
+						}
+					}
+					if allow && !(*st).hijacked.Load() {
+						procFn(session, msg)
+					}
+					(*st).callbackActive.Store(false)
+					if (*st).hijacked.Load() || (*st).closed.Load() || (*st).closing.Load() {
+						FlushBatchedMessagesIn(st, localMsgsIn)
+						return false
+					}
+				}
+				.None => {
+					FlushBatchedMessagesIn(st, localMsgsIn)
+					return true
+				}
+			}
+			.Err(err) => {
+				FlushBatchedMessagesIn(st, localMsgsIn)
+				match (*st).counters {
+					.Some(c) => {
+						_ = (*c).decodeErrors.FetchAdd(1)
+						_ = (*c).totalErrors.FetchAdd(1)
+					}
+					.None => {}
+				}
+				if TryMarkHijackTerminated(st) {
+					(*st).callbackActive.Store(true)
+					DispatchStateEvent(session, .DecodeError(err), plugins, processor)
+					(*st).callbackActive.Store(false)
+					session.Close(true)
+				}
+				return false
+			}
+		}
+	}
+	FlushBatchedMessagesIn(st, localMsgsIn)
 	true
 }

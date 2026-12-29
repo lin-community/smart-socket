@@ -352,3 +352,40 @@ fun BenchHubBroadcastShared500(b: ^testing.Bench) {
 		b.Keep(sent)
 	}
 }
+
+@Bench
+fun BenchByteTreeHeaderFold32(b: ^testing.Bench) {
+	let tree = ByteTree[I64].NewAsciiFold()
+	let hdrs: Array[String, 16] = [
+		"Host", "User-Agent", "Accept", "Accept-Encoding", "Accept-Language", "Connection",
+		"Content-Type", "Content-Length", "Content-Encoding", "Authorization", "Cookie",
+		"Cache-Control", "Transfer-Encoding", "Upgrade", "Sec-WebSocket-Key", "X-Forwarded-For",
+	]
+	var i: I64 = 0
+	for i < hdrs.Len() {
+		_ = tree.InsertString(hdrs[i], i + 1)
+		i += 1
+	}
+	tree.Freeze()
+	let probe = b"cOnTeNt-LeNgTh"
+	b.SetBytes(probe.Len())
+	b.Iter { =>
+		match tree.MatchAsciiFold(probe) {
+			.Some(v) => b.Keep(v)
+			.None => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchFixedByteBufHttpHead(b: ^testing.Bench) {
+	let fb = box FixedByteBuf.New(256)
+	b.SetBytes(42)
+	b.Iter { =>
+		(*fb).Clear()
+		_ = (*fb).WriteBytes(b"HTTP/1.1 200 OK\r\nContent-Length: ")
+		_ = (*fb).WriteI64Ascii(1024)
+		_ = (*fb).WriteBytes(b"\r\n\r\n")
+		b.Keep((*fb).Len())
+	}
+}

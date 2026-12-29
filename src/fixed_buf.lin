@@ -1,0 +1,311 @@
+//! Reusable fixed-capacity zero-allocation (`@NoGC`) wire framing buffer and ASCII/hex helpers.
+//!
+//! Designed for hot-path framing headers (big-endian length fields, HTTP status/Content-Length
+//! lines, chunked hex headers, RESP2 bulk headers, MQTT variable headers) without per-message
+//! heap or `String` allocations.
+
+import core.mem
+
+/// Appends decimal ASCII representation of `v` directly into `dst` without allocating a `String`.
+pub fun AppendI64Ascii(dst: List[U8], v: I64) {
+	if v == 0 {
+		dst.Push(b'0')
+		return
+	}
+	var digits: Array[U8, 24] = Array.Zero()
+	var n: I64 = 0
+	var mag: U64 = 0u64
+	if v < 0 {
+		dst.Push(b'-')
+		// Handle I64_MIN safely without signed negation overflow.
+		mag = ~(v as U64) + 1u64
+	} else {
+		mag = v as U64
+	}
+	for mag > 0u64 {
+		let q = mag / 10u64
+		let rem = (mag - q * 10u64) as U8
+		digits[n] = b'0' + rem
+		n += 1
+		mag = q
+	}
+	var i = n - 1
+	for i >= 0 {
+		dst.Push(digits[i])
+		i -= 1
+	}
+}
+
+/// Appends lowercase hexadecimal ASCII representation of `v` directly into `dst` (0 `String` allocs).
+pub fun AppendU64Hex(dst: List[U8], v: U64) {
+	if v == 0u64 {
+		dst.Push(b'0')
+		return
+	}
+	var digits: Array[U8, 16] = Array.Zero()
+	var n: I64 = 0
+	var cur = v
+	for cur > 0u64 {
+		let nib = (cur & 0xFu64) as U8
+		digits[n] = if nib < 10u8 {
+			b'0' + nib
+		} else {
+			b'a' + (nib - 10u8)
+		}
+		n += 1
+		cur = cur >> 4u64
+	}
+	var i = n - 1
+	for i >= 0 {
+		dst.Push(digits[i])
+		i -= 1
+	}
+}
+
+/// Pre-allocated fixed-capacity byte buffer for zero-allocation (`@NoGC`) wire header assembly.
+///
+/// Allocates its backing buffer once in `New(cap)` and never reallocates; all `Write*` methods
+/// return `false` without mutating the buffer if remaining capacity is insufficient.
+pub struct FixedByteBuf {
+	buf: List[U8]
+	cap: I64
+}
+
+def FixedByteBuf {
+	/// Allocates a fixed-capacity buffer with `cap` bytes (`<= 0` defaults to `512`).
+	pub fun New(cap: I64) -> FixedByteBuf {
+		let c = if cap > 0 { cap } else { 512 }
+		FixedByteBuf{ buf: List[U8].WithCapacity(c); cap: c }
+	}
+
+	/// Returns the fixed capacity in bytes.
+	@NoGC
+	pub fun Cap(self) -> I64 {
+		self.cap
+	}
+
+	/// Returns the current written byte length.
+	@NoGC
+	pub fun Len(self) -> I64 {
+		self.buf.Len()
+	}
+
+	/// Returns the number of writable bytes remaining before capacity is reached.
+	@NoGC
+	pub fun Remaining(self) -> I64 {
+		let rem = self.cap - self.buf.Len()
+		if rem > 0 { rem } else { 0 }
+	}
+
+	/// Returns `true` when zero bytes are currently written.
+	@NoGC
+	pub fun IsEmpty(self) -> Bool {
+		self.buf.Len() == 0
+	}
+
+	/// Resets the write position to `0` while keeping the backing capacity intact.
+	@NoGC
+	pub fun Clear(var self) {
+		self.buf.Clear()
+	}
+
+	/// Returns a zero-copy read-only slice view of the currently written bytes.
+	@NoGC
+	pub fun AsSlice(self) -> Slice[U8] {
+		self.buf.AsSlice()
+	}
+
+	/// Appends a single byte if capacity remains; returns `false` on overflow.
+	@NoGC
+	pub fun WriteByte(var self, b: U8) -> Bool {
+		let cur = self.buf.Len()
+		if cur >= self.cap {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `cur < self.cap <= buf.Cap()`, so writing at `base + cur` and setting len to `cur + 1` is in-bounds.
+			unsafe {
+				let base = buf.AsPtr() as *U8
+				base[cur] = b
+				buf.SetLen(cur + 1)
+			}
+		}
+		true
+	}
+
+	/// Appends `data` if `data.Len() <= Remaining()`; returns `false` without partial writes on overflow.
+	@NoGC
+	pub fun WriteBytes(var self, data: Slice[U8]) -> Bool {
+		let n = data.Len()
+		if n == 0 {
+			return true
+		}
+		let cur = self.buf.Len()
+		if n > self.cap - cur {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf, data) {
+			// SAFETY: `cur + n <= self.cap <= buf.Cap()` and `data` has length `n`.
+			unsafe {
+				let base = buf.AsPtr() as *U8
+				mem.Copy(base + cur, data.AsPtr(), n)
+				buf.SetLen(cur + n)
+			}
+		}
+		true
+	}
+
+	/// Appends a big-endian `U16` (`2` bytes); returns `false` if `< 2` bytes remain.
+	@NoGC
+	pub fun WriteU16Be(var self, v: U16) -> Bool {
+		let cur = self.buf.Len()
+		if self.cap - cur < 2 {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `cur + 2 <= self.cap <= buf.Cap()`.
+			unsafe {
+				let p = buf.AsPtr() as *U8 + cur
+				p[0] = ((v >> 8u16) & 0xFFu16) as U8
+				p[1] = (v & 0xFFu16) as U8
+				buf.SetLen(cur + 2)
+			}
+		}
+		true
+	}
+
+	/// Appends a big-endian `U32` (`4` bytes); returns `false` if `< 4` bytes remain.
+	@NoGC
+	pub fun WriteU32Be(var self, v: U32) -> Bool {
+		let cur = self.buf.Len()
+		if self.cap - cur < 4 {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `cur + 4 <= self.cap <= buf.Cap()`.
+			unsafe {
+				let p = buf.AsPtr() as *U8 + cur
+				p[0] = ((v >> 24u32) & 0xFFu32) as U8
+				p[1] = ((v >> 16u32) & 0xFFu32) as U8
+				p[2] = ((v >> 8u32) & 0xFFu32) as U8
+				p[3] = (v & 0xFFu32) as U8
+				buf.SetLen(cur + 4)
+			}
+		}
+		true
+	}
+
+	/// Appends a big-endian `U64` (`8` bytes); returns `false` if `< 8` bytes remain.
+	@NoGC
+	pub fun WriteU64Be(var self, v: U64) -> Bool {
+		let cur = self.buf.Len()
+		if self.cap - cur < 8 {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `cur + 8 <= self.cap <= buf.Cap()`.
+			unsafe {
+				let p = buf.AsPtr() as *U8 + cur
+				p[0] = ((v >> 56u64) & 0xFFu64) as U8
+				p[1] = ((v >> 48u64) & 0xFFu64) as U8
+				p[2] = ((v >> 40u64) & 0xFFu64) as U8
+				p[3] = ((v >> 32u64) & 0xFFu64) as U8
+				p[4] = ((v >> 24u64) & 0xFFu64) as U8
+				p[5] = ((v >> 16u64) & 0xFFu64) as U8
+				p[6] = ((v >> 8u64) & 0xFFu64) as U8
+				p[7] = (v & 0xFFu64) as U8
+				buf.SetLen(cur + 8)
+			}
+		}
+		true
+	}
+
+	/// Appends decimal ASCII representation of `v` without allocating; returns `false` on overflow.
+	@NoGC
+	pub fun WriteI64Ascii(var self, v: I64) -> Bool {
+		if v == 0 {
+			return self.WriteByte(b'0')
+		}
+		var digits: Array[U8, 24] = Array.Zero()
+		var n: I64 = 0
+		let neg = v < 0
+		var mag: U64 = if neg { ~(v as U64) + 1u64 } else { v as U64 }
+		for mag > 0u64 {
+			let q = mag / 10u64
+			digits[n] = b'0' + (mag - q * 10u64) as U8
+			n += 1
+			mag = q
+		}
+		let total = n + (if neg { 1 } else { 0 })
+		let cur = self.buf.Len()
+		if total > self.cap - cur {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `cur + total <= self.cap <= buf.Cap()`.
+			unsafe {
+				let p = buf.AsPtr() as *U8 + cur
+				var outIdx: I64 = 0
+				if neg {
+					p[0] = b'-'
+					outIdx = 1
+				}
+				var i = n - 1
+				for i >= 0 {
+					p[outIdx] = digits[i]
+					outIdx += 1
+					i -= 1
+				}
+				buf.SetLen(cur + total)
+			}
+		}
+		true
+	}
+
+	/// Appends lowercase hexadecimal ASCII representation of `v` without allocating; returns `false` on overflow.
+	@NoGC
+	pub fun WriteU64Hex(var self, v: U64) -> Bool {
+		if v == 0u64 {
+			return self.WriteByte(b'0')
+		}
+		var digits: Array[U8, 16] = Array.Zero()
+		var n: I64 = 0
+		var curVal = v
+		for curVal > 0u64 {
+			let nib = (curVal & 0xFu64) as U8
+			digits[n] = if nib < 10u8 {
+				b'0' + nib
+			} else {
+				b'a' + (nib - 10u8)
+			}
+			n += 1
+			curVal = curVal >> 4u64
+		}
+		let cur = self.buf.Len()
+		if n > self.cap - cur {
+			return false
+		}
+		let buf = self.buf
+		fixed (buf) {
+			// SAFETY: `cur + n <= self.cap <= buf.Cap()`.
+			unsafe {
+				let p = buf.AsPtr() as *U8 + cur
+				var outIdx: I64 = 0
+				var i = n - 1
+				for i >= 0 {
+					p[outIdx] = digits[i]
+					outIdx += 1
+					i -= 1
+				}
+				buf.SetLen(cur + n)
+			}
+		}
+		true
+	}
+}

@@ -9,7 +9,6 @@ import std.tls
 /// Reusable compacting read buffer enforcing a hard `maxBytes` memory budget.
 pub struct ReadBuffer {
 	buf: List[U8]
-	scratch: List[U8]
 	readPos: I64
 	maxBytes: I64
 }
@@ -23,12 +22,7 @@ def ReadBuffer {
 		} else {
 			4096
 		}
-		ReadBuffer{
-			buf: List[U8].WithCapacity(initC)
-			scratch: List[U8].New()
-			readPos: 0
-			maxBytes: maxB
-		}
+		ReadBuffer{ buf: List[U8].WithCapacity(initC); readPos: 0; maxBytes: maxB }
 	}
 
 	/// Creates a `ReadBuffer` bounded by `maxBytes`.
@@ -62,11 +56,13 @@ def ReadBuffer {
 	}
 
 	/// Returns a read-only zero-copy slice of the unread bytes.
+	@NoGC
 	pub fun ReadableSlice(self) -> Slice[U8] {
 		self.buf.AsSlice()[self.readPos..self.buf.Len()]
 	}
 
 	/// Returns a zero-copy read-only slice covering unread offsets `[startOffset, endOffset)`.
+	@NoGC
 	pub fun PeekSlice(self, startOffset: I64, endOffset: I64) -> Slice[U8] {
 		let rem = self.ReadableLen()
 		let s = if startOffset < 0 {
@@ -87,6 +83,7 @@ def ReadBuffer {
 	}
 
 	/// Advances the read cursor by `n` bytes, resetting immediately when drained.
+	@NoGC
 	pub fun Consume(var self, n: I64) {
 		if n <= 0 {
 			return
@@ -101,6 +98,7 @@ def ReadBuffer {
 	}
 
 	/// Shifts unread bytes back to offset `0` in-place via `core.mem.Move` (zero auxiliary allocation).
+	@NoGC
 	pub fun Compact(var self) {
 		let total = self.buf.Len()
 		if self.readPos <= 0 {
@@ -126,9 +124,29 @@ def ReadBuffer {
 	}
 
 	/// Clears all buffered bytes and resets the read cursor to `0`.
+	@NoGC
 	pub fun Clear(var self) {
 		self.buf.Clear()
 		self.readPos = 0
+	}
+
+	/// Reclaims oversized backing storage back down to `targetCap` when the buffer is drained.
+	pub fun ShrinkIfOversized(var self, maxRetain: I64, targetCap: I64) {
+		if self.ReadableLen() != 0 {
+			return
+		}
+		let limit = if maxRetain > 0 { maxRetain } else { 65_536 }
+		if self.buf.Cap() > limit {
+			let nextCap = if targetCap > 0 && targetCap <= self.maxBytes {
+				targetCap
+			} else if self.maxBytes < 4096 {
+				self.maxBytes
+			} else {
+				4096
+			}
+			self.buf = List[U8].WithCapacity(nextCap)
+			self.readPos = 0
+		}
 	}
 
 	/// Appends `data` to the buffer after compacting if needed, enforcing `maxBytes`.
@@ -141,24 +159,39 @@ def ReadBuffer {
 		if n > self.maxBytes - readable {
 			return .Err(SocketError.New(.LimitExceeded, "read buffer exceeded maxReadBufferBytes"))
 		}
-		if self.readPos == self.buf.Len() {
+		let total = self.buf.Len()
+		if self.readPos >= total {
 			self.buf.Clear()
 			self.readPos = 0
-		} else if n > self.maxBytes - self.buf.Len() || (self.readPos > 0 && self.readPos >= self.buf.Cap() / 2) {
-			self.Compact()
+		} else if self.readPos > 0 {
+			let cap = self.buf.Cap()
+			let tailFree = cap - total
+			if n > self.maxBytes - total || (tailFree < n && (cap - readable >= n || self.readPos >= cap / 2)) {
+				self.Compact()
+			}
 		}
 		self.buf.AppendSlice(data)
 		.Ok(.())
 	}
 
 	fun PrepareReadSpace(var self, maxChunk: I64) -> I64 ! SocketError {
-		if self.readPos == self.buf.Len() {
+		let total = self.buf.Len()
+		if self.readPos >= total {
 			self.buf.Clear()
 			self.readPos = 0
-		} else if self.readPos > 0 &&
-				(self.readPos >= self.buf.Cap() / 2 || self.buf.Len() >= self.maxBytes ||
-				(maxChunk > 0 && maxChunk > self.maxBytes - self.buf.Len())) {
-			self.Compact()
+		} else if self.readPos > 0 {
+			let cap = self.buf.Cap()
+			let readable = total - self.readPos
+			let tailFree = cap - total
+			let want = if maxChunk > 0 { maxChunk } else { 1 }
+			let needsForMax = total >= self.maxBytes || (maxChunk > 0 && maxChunk > self.maxBytes - total)
+			// Avoid needless mem.Move when free tail capacity already fits `want`;
+			// compact when it prevents buffer growth, approaches maxBytes, or shifts a tiny leftover fragment.
+			if needsForMax ||
+					(tailFree < want && (cap - readable >= want || self.readPos >= cap / 2)) ||
+					(readable <= 256 && self.readPos >= 2048) {
+				self.Compact()
+			}
 		}
 		let avail = self.maxBytes - self.buf.Len()
 		if avail <= 0 {
@@ -212,6 +245,7 @@ def ReadBuffer {
 	}
 
 	/// Returns the byte at relative offset `i` from `readPos`, or `.None` if out of bounds.
+	@NoGC
 	pub fun PeekByte(self, i: I64) -> ?U8 {
 		if i < 0 || self.readPos + i >= self.buf.Len() {
 			return .None
@@ -220,6 +254,7 @@ def ReadBuffer {
 	}
 
 	/// Reads a big-endian `U16` at the start of the unread region without consuming bytes.
+	@NoGC
 	pub fun ReadU16Be(self) -> ?U16 {
 		if self.ReadableLen() < 2 {
 			return .None
@@ -230,6 +265,7 @@ def ReadBuffer {
 	}
 
 	/// Reads a big-endian `U32` at the start of the unread region without consuming bytes.
+	@NoGC
 	pub fun ReadU32Be(self) -> ?U32 {
 		if self.ReadableLen() < 4 {
 			return .None
@@ -297,6 +333,7 @@ def ReadBuffer {
 		.Ok(.Some(.(headerBytes, totalLen)))
 	}
 
+	@NoGC
 	fun FindByteRange(self, b: U8, absStart: I64, absEnd: I64) -> ?I64 {
 		let rem = absEnd - absStart
 		if rem <= 0 {
@@ -336,27 +373,52 @@ def ReadBuffer {
 	}
 
 	/// Finds the first relative offset of byte `b` in the unread region using 128-bit SIMD.
+	@NoGC
 	pub fun FindByte(self, b: U8) -> ?I64 {
 		self.FindByteRange(b, self.readPos, self.buf.Len())
 	}
 
-	/// Finds the first relative offset of `delim` in the unread region using 4x16B SIMD first-byte scan + `mem.Equal`.
+	/// Finds the first relative offset (`>= startOffset`) of byte `b` in the unread region using 128-bit SIMD.
+	@NoGC
+	pub fun FindByteFrom(self, b: U8, startOffset: I64) -> ?I64 {
+		let off = if startOffset > 0 { startOffset } else { 0 }
+		let absStart = self.readPos + off
+		let absEnd = self.buf.Len()
+		if absStart >= absEnd {
+			return .None
+		}
+		self.FindByteRange(b, absStart, absEnd)
+	}
+
+	/// Finds the first relative offset of `delim` in the unread region using 16B SIMD first-byte scan + `mem.Equal`.
+	@NoGC
 	pub fun FindBytes(self, delim: Slice[U8]) -> ?I64 {
+		self.FindBytesFrom(delim, 0)
+	}
+
+	/// Finds the first relative offset (`>= startOffset`) of `delim` in the unread region using SIMD + `mem.Equal`.
+	@NoGC
+	pub fun FindBytesFrom(self, delim: Slice[U8], startOffset: I64) -> ?I64 {
+		let off = if startOffset > 0 { startOffset } else { 0 }
+		let remTotal = self.ReadableLen()
+		if off > remTotal {
+			return .None
+		}
 		let dlen = delim.Len()
 		if dlen == 0 {
-			return .Some(0)
+			return .Some(off)
 		}
-		let rem = self.ReadableLen()
+		let rem = remTotal - off
 		if rem < dlen {
 			return .None
 		}
 		let first = delim[0]
 		if dlen == 1 {
-			return self.FindByte(first)
+			return self.FindByteFrom(first, off)
 		}
-		let maxStart = self.readPos + rem - dlen
+		let maxStart = self.readPos + remTotal - dlen
 		let slice = self.buf.AsSlice()
-		var searchFrom = self.readPos
+		var searchFrom = self.readPos + off
 		for searchFrom <= maxStart {
 			match self.FindByteRange(first, searchFrom, maxStart + 1) {
 				.None => return .None

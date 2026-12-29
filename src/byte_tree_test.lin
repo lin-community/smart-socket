@@ -1,0 +1,383 @@
+//! Comprehensive unit, edge-case, and concurrent `--race` tests for `ByteTree[V]`,
+//! `FixedByteBuf`, `AppendI64Ascii`/`AppendU64Hex`, and `ReadBuffer` pipelined helpers.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.sync
+import std.testing
+
+@Test
+fun TestByteTreeEmptyAndEmptyKey(t: ^testing.Test) {
+	let empty = ByteTree[I64].New()
+	t.Assert(empty.IsEmpty())
+	t.Equal(empty.Len(), 0)
+	t.Assert(!empty.IsFrozen())
+	t.AssertNone(empty.Match(b""))
+	t.AssertNone(empty.Match(b"GET"))
+	t.AssertNone(empty.MatchAsciiFold(b"get"))
+	t.AssertNone(empty.MatchLongestPrefix(b"/api"))
+	t.AssertNone(empty.MatchLongestPrefixAsciiFold(b"/API"))
+	t.AssertNone(empty.MatchUntil(b"GET /", b' '))
+	t.AssertNone(empty.MatchUntilAsciiFold(b"Host: x", b':'))
+
+	empty.Freeze()
+	t.Assert(empty.IsFrozen())
+	t.AssertNone(empty.Match(b""))
+	t.AssertNone(empty.Match(b"GET"))
+	t.AssertNone(empty.MatchLongestPrefix(b"/api"))
+	t.AssertNone(empty.MatchUntil(b"GET /", b' '))
+	// Idempotent Freeze + post-freeze Insert fails cleanly.
+	empty.Freeze()
+	t.Equal(t.AssertErr(empty.Insert(b"a", 1)).kind, .InvalidInput)
+
+	// Empty key `b""` works as root terminal before and after Freeze.
+	let withEmpty = ByteTree[I64].New()
+	_ = t.AssertOk(withEmpty.Insert(b"", 99))
+	_ = t.AssertOk(withEmpty.Insert(b"/api", 10))
+	t.Equal(withEmpty.Len(), 2)
+	t.Equal(withEmpty.Match(b""), .Some(99))
+	let lp0 = t.AssertSome(withEmpty.MatchLongestPrefix(b"/other"))
+	t.Equal(lp0.value, 99)
+	t.Equal(lp0.matchedLen, 0)
+	let mu0 = t.AssertSome(withEmpty.MatchUntil(b":value", b':'))
+	t.Equal(mu0.value, 99)
+	t.Equal(mu0.matchedLen, 0)
+
+	withEmpty.Freeze()
+	t.Equal(withEmpty.Match(b""), .Some(99))
+	t.Equal(withEmpty.Match(b"/api"), .Some(10))
+	let lp1 = t.AssertSome(withEmpty.MatchLongestPrefix(b"/other"))
+	t.Equal(lp1.value, 99)
+	t.Equal(lp1.matchedLen, 0)
+	let lp2 = t.AssertSome(withEmpty.MatchLongestPrefix(b"/api/v1"))
+	t.Equal(lp2.value, 10)
+	t.Equal(lp2.matchedLen, 4)
+	let mu1 = t.AssertSome(withEmpty.MatchUntil(b":value", b':'))
+	t.Equal(mu1.value, 99)
+	t.Equal(mu1.matchedLen, 0)
+}
+
+@Test
+fun TestByteTreeHttpMethodsAndAsciiFoldHeaders(t: ^testing.Test) {
+	// 1. Exact HTTP methods + single-pass MatchUntil(b' ')
+	let methods = ByteTree[I64].New()
+	let methodNames: Array[String, 9] = [
+		"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE",
+	]
+	var i: I64 = 0
+	for i < methodNames.Len() {
+		_ = t.AssertOk(methods.InsertString(methodNames[i], i + 1))
+		i += 1
+	}
+	// Overwrite existing key does not change Len.
+	_ = t.AssertOk(methods.Insert(b"GET", 100))
+	t.Equal(methods.Len(), 9)
+	_ = t.AssertOk(methods.Insert(b"GET", 1))
+	t.Equal(methods.Len(), 9)
+
+	// Verify unfrozen vs frozen parity.
+	let unfrozenNodes = methods.NodeCount()
+	i = 0
+	for i < methodNames.Len() {
+		t.Equal(methods.Match(methodNames[i].Bytes()), .Some(i + 1))
+		let line = methodNames[i] + " /ping HTTP/1.1\r\n"
+		let m = t.AssertSome(methods.MatchUntil(line.Bytes(), b' '))
+		t.Equal(m.value, i + 1)
+		t.Equal(m.matchedLen, methodNames[i].Len())
+		i += 1
+	}
+	t.AssertNone(methods.Match(b"get"))
+	t.AssertNone(methods.MatchUntil(b"GETS /ping", b' '))
+	t.AssertNone(methods.MatchUntil(b"GET", b' '))
+
+	methods.Freeze()
+	t.Assert(methods.NodeCount() < unfrozenNodes, "radix Freeze should compress linear chains")
+	i = 0
+	for i < methodNames.Len() {
+		t.Equal(methods.Match(methodNames[i].Bytes()), .Some(i + 1))
+		let line = methodNames[i] + " /ping HTTP/1.1\r\n"
+		let m = t.AssertSome(methods.MatchUntil(line.Bytes(), b' '))
+		t.Equal(m.value, i + 1)
+		t.Equal(m.matchedLen, methodNames[i].Len())
+		i += 1
+	}
+	t.AssertNone(methods.Match(b"get"))
+	t.Equal(methods.MatchAsciiFold(b"get"), .Some(1))
+	t.Equal(methods.MatchAsciiFold(b"DeLeTe"), .Some(4))
+	t.AssertNone(methods.MatchUntil(b"GETS /ping", b' '))
+	t.AssertNone(methods.MatchUntil(b"GET", b' '))
+
+	// 2. HTTP common headers in NewAsciiFold() mode (32 headers triggering dense + radix paths).
+	let hdrs = ByteTree[I64].NewAsciiFold()
+	let headerNames: Array[String, 32] = [
+		"Host", "User-Agent", "Accept", "Accept-Encoding", "Accept-Language", "Connection",
+		"Content", "Content-Type", "Content-Length", "Content-Encoding", "Content-Disposition",
+		"Authorization", "Cookie", "Set-Cookie", "Cache-Control", "Transfer-Encoding", "Upgrade",
+		"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol",
+		"Sec-WebSocket-Extensions", "X-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP",
+		"X-Request-ID", "Origin", "Referer", "If-None-Match", "If-Modified-Since", "Range",
+		"Expect", "TE",
+	]
+	i = 0
+	for i < headerNames.Len() {
+		_ = t.AssertOk(hdrs.InsertString(headerNames[i], i + 10))
+		i += 1
+	}
+	// Duplicate with different casing updates in place.
+	_ = t.AssertOk(hdrs.Insert(b"content-type", 999))
+	t.Equal(hdrs.Len(), 32)
+	_ = t.AssertOk(hdrs.Insert(b"CONTENT-TYPE", 17))
+	t.Equal(hdrs.Len(), 32)
+
+	hdrs.Freeze()
+	i = 0
+	for i < headerNames.Len() {
+		let want = i + 10
+		t.Equal(hdrs.Match(headerNames[i].Bytes()), .Some(want))
+		t.Equal(hdrs.MatchAsciiFold(headerNames[i].Bytes()), .Some(want))
+		let wire = headerNames[i] + ": some-value\r\n"
+		let u = t.AssertSome(hdrs.MatchUntilAsciiFold(wire.Bytes(), b':'))
+		t.Equal(u.value, want)
+		t.Equal(u.matchedLen, headerNames[i].Len())
+		i += 1
+	}
+	// Mixed arbitrary casing checks
+	t.Equal(hdrs.MatchAsciiFold(b"hOsT"), .Some(10))
+	t.Equal(hdrs.MatchAsciiFold(b"cOnTeNt-LeNgTh"), .Some(18))
+	t.Equal(hdrs.Match(b"SEC-WEBSOCKET-KEY"), .Some(27))
+	let mShort = t.AssertSome(hdrs.MatchUntilAsciiFold(b"CONTENT: foo", b':'))
+	t.Equal(mShort.value, 16)
+	t.Equal(mShort.matchedLen, 7)
+	let mLong = t.AssertSome(hdrs.MatchUntilAsciiFold(b"cOnTeNt-TyPe: text/plain", b':'))
+	t.Equal(mLong.value, 17)
+	t.Equal(mLong.matchedLen, 12)
+	t.AssertNone(hdrs.MatchUntilAsciiFold(b"Content-Unknown: x", b':'))
+	t.AssertNone(hdrs.MatchUntilAsciiFold(b"Content-Type", b':'))
+	t.AssertNone(hdrs.MatchAsciiFold(b"X-Not-Present"))
+}
+
+@Test
+fun TestByteTreeDualCaseBinarySparseDenseAndDelimiterEdge(t: ^testing.Test) {
+	// 1. Exact-case tree with conflicting sibling cases ("Ab", "aC", "aD", "Content-Type")
+	//    verifying MatchAsciiFold + MatchLongestPrefixAsciiFold both unfrozen and frozen.
+	let mixed = ByteTree[I64].New()
+	_ = t.AssertOk(mixed.Insert(b"Ab", 1))
+	_ = t.AssertOk(mixed.Insert(b"aC", 2))
+	_ = t.AssertOk(mixed.Insert(b"aDeF", 3))
+	_ = t.AssertOk(mixed.Insert(b"Content-Type", 4))
+	_ = t.AssertOk(mixed.Insert(b"a b", 5))
+
+	// Unfrozen checks
+	t.Equal(mixed.Match(b"Ab"), .Some(1))
+	t.AssertNone(mixed.Match(b"ab"))
+	t.Equal(mixed.MatchAsciiFold(b"ab"), .Some(1))
+	t.Equal(mixed.MatchAsciiFold(b"AC"), .Some(2))
+	t.Equal(mixed.MatchAsciiFold(b"ADEF"), .Some(3))
+	t.Equal(mixed.MatchAsciiFold(b"content-type"), .Some(4))
+	let lpUnf = t.AssertSome(mixed.MatchLongestPrefixAsciiFold(b"ADEF/tail"))
+	t.Equal(lpUnf.value, 3)
+	t.Equal(lpUnf.matchedLen, 4)
+
+	// Frozen checks
+	mixed.Freeze()
+	t.Equal(mixed.Match(b"Ab"), .Some(1))
+	t.AssertNone(mixed.Match(b"ab"))
+	t.Equal(mixed.MatchAsciiFold(b"ab"), .Some(1))
+	t.Equal(mixed.MatchAsciiFold(b"AB"), .Some(1))
+	t.Equal(mixed.MatchAsciiFold(b"ac"), .Some(2))
+	t.Equal(mixed.MatchAsciiFold(b"AC"), .Some(2))
+	t.Equal(mixed.MatchAsciiFold(b"adef"), .Some(3))
+	t.Equal(mixed.MatchAsciiFold(b"CONTENT-TYPE"), .Some(4))
+	let lpFrz = t.AssertSome(mixed.MatchLongestPrefixAsciiFold(b"ADEF/tail"))
+	t.Equal(lpFrz.value, 3)
+	t.Equal(lpFrz.matchedLen, 4)
+	// Key containing delimiter (`"a b"`) must NOT match across first `' '` when calling MatchUntil(_, b' ').
+	t.AssertNone(mixed.MatchUntil(b"a b ", b' '))
+	t.Equal(mixed.Match(b"a b"), .Some(5))
+
+	// 2. Full binary 0x00..0xFF + wide-span binary search (> 8 children spanning 0x00..0xFF) + 128B radix key.
+	let bin = ByteTree[I64].New()
+	let wideFirst: Array[U8, 12] = [
+		0x00u8, 0x01u8, 0x10u8, 0x20u8, 0x41u8, 0x61u8, 0x7Fu8, 0x80u8, 0xA0u8, 0xC0u8, 0xFEu8,
+		0xFFu8,
+	]
+	var i: I64 = 0
+	for i < wideFirst.Len() {
+		let k: Array[U8, 3] = [0xAAu8, wideFirst[i], 0x55u8]
+		_ = t.AssertOk(bin.Insert(k.AsSlice(), i + 100))
+		i += 1
+	}
+	let longKey = List[U8].WithCapacity(128)
+	i = 0
+	for i < 128 {
+		longKey.Push((i % 251) as U8)
+		i += 1
+	}
+	_ = t.AssertOk(bin.Insert(longKey.AsSlice(), 777))
+	let beforeNodes = bin.NodeCount()
+	bin.Freeze()
+	t.Assert(bin.NodeCount() < beforeNodes / 2, "128B key should compress into 1 edge")
+	t.Equal(bin.Match(longKey.AsSlice()), .Some(777))
+	i = 0
+	for i < wideFirst.Len() {
+		let k: Array[U8, 3] = [0xAAu8, wideFirst[i], 0x55u8]
+		t.Equal(bin.Match(k.AsSlice()), .Some(i + 100))
+		i += 1
+	}
+	let missing: Array[U8, 3] = [0xAAu8, 0x99u8, 0x55u8]
+	t.AssertNone(bin.Match(missing.AsSlice()))
+
+	// 3. Static/prefix routing longest-prefix match (arbor / router / MQTT fast path).
+	let routes = ByteTree[String].New()
+	_ = t.AssertOk(routes.InsertString("/", "root"))
+	_ = t.AssertOk(routes.InsertString("/api", "api"))
+	_ = t.AssertOk(routes.InsertString("/api/v1", "api-v1"))
+	_ = t.AssertOk(routes.InsertString("/api/v1/users", "users"))
+	_ = t.AssertOk(routes.InsertString("/static/", "static"))
+	_ = t.AssertOk(routes.InsertString("/healthz", "healthz"))
+	routes.Freeze()
+
+	let r1 = t.AssertSome(routes.MatchLongestPrefix(b"/api/v1/users/42"))
+	t.Equal(r1.value, "users")
+	t.Equal(r1.matchedLen, 13)
+	let r2 = t.AssertSome(routes.MatchLongestPrefix(b"/api/v1/orders"))
+	t.Equal(r2.value, "api-v1")
+	t.Equal(r2.matchedLen, 7)
+	let r3 = t.AssertSome(routes.MatchLongestPrefix(b"/api/v2"))
+	t.Equal(r3.value, "api")
+	t.Equal(r3.matchedLen, 4)
+	let r4 = t.AssertSome(routes.MatchLongestPrefix(b"/unknown"))
+	t.Equal(r4.value, "root")
+	t.Equal(r4.matchedLen, 1)
+	t.AssertNone(routes.MatchLongestPrefix(b"relative/path"))
+}
+
+@Test
+fun TestByteTreeFrozenConcurrentReadsRace(t: ^testing.Test) {
+	let tree = ByteTree[I64].NewAsciiFold()
+	let keys: Array[String, 8] = [
+		"Host", "Content-Type", "Content-Length", "Connection", "Accept-Encoding", "User-Agent",
+		"Authorization", "Upgrade",
+	]
+	var i: I64 = 0
+	for i < keys.Len() {
+		_ = t.AssertOk(tree.InsertString(keys[i], i + 1))
+		i += 1
+	}
+	tree.Freeze()
+	let shared = box tree
+	let hits = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+
+	var w: I64 = 0
+	for w < 16 {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			var iter: I64 = 0
+			for iter < 500 {
+				let idx = (wid + iter) % keys.Len()
+				let k = keys[idx]
+				if (*shared).MatchAsciiFold(k.Bytes()) == .Some(idx + 1) {
+					_ = (*hits).FetchAdd(1)
+				}
+				if (*shared).Match(k.Bytes()) == .Some(idx + 1) {
+					_ = (*hits).FetchAdd(1)
+				}
+				iter += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Equal((*hits).Load(), 16 * 500 * 2)
+}
+
+@Test
+fun TestFixedByteBufAndWireFormattingHelpers(t: ^testing.Test) {
+	var fb = FixedByteBuf.New(64)
+	t.Equal(fb.Cap(), 64)
+	t.Equal(fb.Len(), 0)
+	t.Equal(fb.Remaining(), 64)
+	t.Assert(fb.IsEmpty())
+
+	t.Assert(fb.WriteBytes(b"HTTP/1.1 200 OK\r\nContent-Length: "))
+	t.Assert(fb.WriteI64Ascii(123456))
+	t.Assert(fb.WriteBytes(b"\r\n\r\n"))
+	t.Equal(String.FromBytes(fb.AsSlice()), "HTTP/1.1 200 OK\r\nContent-Length: 123456\r\n\r\n")
+
+	fb.Clear()
+	t.Assert(fb.IsEmpty())
+	t.Assert(fb.WriteU16Be(0x1234u16))
+	t.Assert(fb.WriteU32Be(0x56789ABCu32))
+	t.Assert(fb.WriteU64Be(0x0102030405060708u64))
+	let raw = fb.AsSlice()
+	t.Equal(raw.Len(), 14)
+	t.Equal(raw[0], 0x12u8)
+	t.Equal(raw[1], 0x34u8)
+	t.Equal(raw[2], 0x56u8)
+	t.Equal(raw[5], 0xBCu8)
+	t.Equal(raw[6], 0x01u8)
+	t.Equal(raw[13], 0x08u8)
+
+	// Extreme signed/unsigned values + hex formatting + exact overflow safety (no partial writes!).
+	var small = FixedByteBuf.New(24)
+	t.Assert(small.WriteI64Ascii(0))
+	t.Assert(small.WriteByte(b','))
+	t.Assert(small.WriteI64Ascii(-9223372036854775807 - 1))
+	t.Equal(String.FromBytes(small.AsSlice()), "0,-9223372036854775808")
+	let beforeLen = small.Len()
+	t.Assert(!small.WriteBytes(b"TOO-LONG"))
+	t.Equal(small.Len(), beforeLen)
+
+	small.Clear()
+	t.Assert(small.WriteU64Hex(0u64))
+	t.Assert(small.WriteByte(b','))
+	t.Assert(small.WriteU64Hex(0xdeadbeefu64))
+	t.Equal(String.FromBytes(small.AsSlice()), "0,deadbeef")
+
+	// Standalone AppendI64Ascii / AppendU64Hex
+	let out = List[U8].New()
+	AppendI64Ascii(out, -42)
+	out.Push(b'|')
+	AppendI64Ascii(out, 9223372036854775807)
+	out.Push(b'|')
+	AppendU64Hex(out, 0x1a2b3cu64)
+	t.Equal(String.FromBytes(out.AsSlice()), "-42|9223372036854775807|1a2b3c")
+}
+
+@Test
+fun TestReadBufferFindFromAndShrink(t: ^testing.Test) {
+	var rb = ReadBuffer.New(64, 131_072)
+	_ = t.AssertOk(rb.Append(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"))
+
+	let line1 = t.AssertSome(rb.FindBytesFrom(b"\r\n", 0))
+	t.Equal(line1, 18)
+	let line2 = t.AssertSome(rb.FindBytesFrom(b"\r\n", line1 + 2))
+	t.Equal(line2, 35)
+	let colon2 = t.AssertSome(rb.FindByteFrom(b':', line1 + 2))
+	t.Equal(colon2, 24)
+	let endHdr = t.AssertSome(rb.FindBytesFrom(b"\r\n\r\n", line1))
+	t.Equal(endHdr, 59)
+	t.AssertNone(rb.FindBytesFrom(b"\r\n", 62))
+	t.AssertNone(rb.FindByteFrom(b':', 60))
+
+	// Grow beyond 64 KiB, drain, and verify ShrinkIfOversized reclaims backing storage.
+	let big = List[U8].WithCapacity(80_000)
+	var i: I64 = 0
+	for i < 80_000 {
+		big.Push(b'z')
+		i += 1
+	}
+	_ = t.AssertOk(rb.Append(big.AsSlice()))
+	t.Assert(rb.Capacity() >= 80_000)
+	// Non-empty buffer must NOT shrink.
+	rb.ShrinkIfOversized(16_384, 4096)
+	t.Assert(rb.Capacity() >= 80_000)
+	rb.Consume(rb.ReadableLen())
+	t.Equal(rb.ReadableLen(), 0)
+	rb.ShrinkIfOversized(16_384, 4096)
+	t.Assert(rb.Capacity() <= 16_384, "drained ReadBuffer should shrink back to targetCap")
+}

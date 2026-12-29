@@ -4,7 +4,9 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin minimalist high-performance TCP/TLS/UDP long-connection engine built on Lin's M:N coroutines and netpoller (`kqueue`/`epoll`/`IOCP`), inspired by Java's `smart-socket`.
 
-- **100% pure Lin (`[pure]`)**: zero FFI, zero external dependencies; the only `unsafe` lines are bounded `fixed`-pinned `core.simd.U8x16.Load` calls annotated with `// SAFETY:`.
+- **100% pure Lin (`[pure]`)**: zero FFI, zero external dependencies; the only `unsafe` lines are bounded `fixed`-pinned SIMD/pointer hot loops annotated with `// SAFETY:`.
+- **Flat zero-alloc `ByteTree[V]` & `FixedByteBuf`**: cache-resident 2-array compressed radix trie with O(1) 256-entry root jump table, dense child slices, ASCII case-folding (`MatchAsciiFold`), longest-prefix match (`MatchLongestPrefix`), single-pass delimiter scanning (`MatchUntil` / `MatchUntilAsciiFold`), and lock-free frozen concurrent reads (`@NoGC`, `0 B/op`, **4.1×–5.5×** faster than wire `Map[String, I64]` lookups). Paired with `@NoGC` `FixedByteBuf` (`WriteU16Be`/`WriteU32Be`/`WriteU64Be`/`WriteI64Ascii`/`WriteU64Hex`).
+- **Opt-in fiber-local direct-write mode & zero-lock session factories**: `ServerOptions.directWrite = true` runs a single M:N fiber per connection with a coalesced `outBuf` (`Session.AppendOut`, `WriteOutWith`, `FlushOut`, `FlushOutVectored*`, `SendFileOut`), automatic high-water `outBufMaxRetain` shrinking, and `QuickServer.WithSessionFactory` / `WithProcessorFactory` + lock-free `SetUserData` / `SetRawAttachment` — pushing **1.92M–2.14M RPS** (`3.11×` faster on `c=64, p=16` pipelined bursts) with zero global map locks and zero write-queue channel hops.
 - **Immutable zero-copy broadcasting**: `SharedBytes` + `WritePayload` + `WriteBatch.Single` writes single large frames directly from `Slice[U8]` (no copy into `batchBuf`), while `WriteBatch.Coalesced` merges small frames. Zero-polling `Session.Flush(timeoutMs)` works identically across Plain TCP, TLS 1.3, and `CustomTransport`.
 - **SIMD scanning & 0-alloc decoding**: `core.simd.U8x16` vectorized `ReadBuffer.FindByte` / `FindBytes` (`7.64 GB/s`, `0 B/op`), plus `PeekLengthField` / `PeekSlice` / `DecodeLengthFramesZeroCopy` (`10.0 us`, `0 B/op`, `0 allocs/op` for 100 sticky frames).
 - **Sharded ordered UDP virtual sessions**: `UdpServer[T]` / `UdpClient[T]` map remote `SocketAddr` peers onto stateful `UdpSession` handles with zero idle coroutines per peer, Fail-Closed hard caps, TTL eviction, and `Fnv1a64(remoteAddr) % workerCount` ordered shards.
@@ -17,10 +19,10 @@ Requires Lin `>=0.22.0`. Add `smart-socket` to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.4" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.5" }
 ```
 
-Recent `0.2.4` updates align with official `Lin 0.22.0-rc.1`, add `HijackedConn.SpliceTo` / `SpliceTcp` zero-copy proxying alongside `WriteVectored*` and `SendFile`, harden `SwitchableProtocol` pipelined upgrades (including fast `PauseRead`/`ResumeRead`), drain pending `Flush` acks on immediate close, and roll back malformed first-packet UDP peers before session-table admission.
+Recent `0.2.5` upgrades introduce the flat zero-alloc `@NoGC` `ByteTree[V]` radix trie (exact, ASCII case-fold, longest-prefix, single-pass `MatchUntil`, and lock-free `Freeze()`), `@NoGC` `FixedByteBuf` wire framing buffer, opt-in fiber-local `directWrite` mode (`Session.AppendOut` / `WriteOutWith` / `FlushOut*` / `SendFileOut` / `BufferedReadLen` with high-water `outBufMaxRetain` shrink), `QuickServer.WithSessionFactory` / `WithProcessorFactory`, lock-free `Session.SetUserData` / `SetRawAttachment`, and `ReadBuffer.FindByteFrom` / `FindBytesFrom` / `ShrinkIfOversized` — all 100% SemVer backward-compatible (`0 breaking`).
 
 ## Quick Start
 
@@ -55,11 +57,11 @@ See [`examples/echo_server.lin`](examples/echo_server.lin) and [`examples/length
 ## Core APIs
 
 - **Errors & options**: `SocketErrorKind`, `SocketError`, `BackpressurePolicy`, `ServerOptions`, `UdpOptions`
-- **Zero-copy buffers**: `ReadBuffer` (`PeekLengthField`, `PeekSlice`, SIMD `FindByte` / `FindBytes`), `SharedBytes` (`FromOwned`, `FromSlice`, `FromString`), `WritePayload`, `WriteBatch`, `WriteBuffer` (`Enqueue`, `EnqueueOwned`, `EnqueueShared`, `EnqueueFlushAck`, `WaitAndDrainWriteBatch`, `TryDrainWriteBatch`)
+- **Zero-copy buffers & radix lookup**: `ReadBuffer` (`PeekLengthField`, `PeekSlice`, SIMD `FindByte` / `FindByteFrom` / `FindBytes` / `FindBytesFrom`, `ShrinkIfOversized`), `ByteTree[V]` (`New`, `NewAsciiFold`, `Insert`, `Freeze`, `Match`, `MatchAsciiFold`, `MatchLongestPrefix`, `MatchUntil`, `MatchUntilAsciiFold`), `FixedByteBuf` (`WriteBytes`, `WriteU16Be`/`U32Be`/`U64Be`, `WriteI64Ascii`, `WriteU64Hex`), `AppendI64Ascii`, `AppendU64Hex`, `SharedBytes`, `WritePayload`, `WriteBatch`, `WriteBuffer`
 - **Protocols & upgrades**: `Protocol[T]`, `SwitchableProtocol[T]`, `DecodeLengthFramesZeroCopy`, `LengthFieldProtocol`, `DelimiterProtocol`, `FixedLengthProtocol`, `LineProtocol`, `IsValidUtf8Bytes`
-- **Sessions & transports**: `StateEvent`, `MessageProcessor[T]`, `Session` (`Write`, `WriteFlush`, `WriteOwned`, `WriteShared`, `WriteVectored`, `WriteAllVectored`, `WriteVectoredPair`, `WriteVectoredHeadShared`, `WriteVectoredSegments`, `SendFile`, `Hijack`, `Flush`, `PauseRead`, `ResumeRead`, lazy `SetAttachment` / `Attachment`, `Close`), `HijackedConn` (`WriteVectored`, `WriteAllVectored`, `SendFile`, `SpliceTo`), `SpliceTcp`, `CustomTransport`
+- **Sessions & transports**: `StateEvent`, `MessageProcessor[T]`, `SessionPipeline[T]`, `Session` (`Write`, `WriteFlush`, `WriteOwned`, `WriteShared`, `WriteVectored*`, `SendFile`, fiber-local `AppendOut` / `WriteOutWith` / `FlushOut` / `FlushOutVectored*` / `SendFileOut` / `BufferedReadLen`, lock-free `SetUserData` / `SetRawAttachment`, `Hijack`, `Flush`, `PauseRead`, `ResumeRead`, lazy `SetAttachment` / `Attachment`, `Close`), `HijackedConn` (`WriteVectored`, `WriteAllVectored`, `SendFile`, `SpliceTo`), `SpliceTcp`, `CustomTransport`
 - **Plugins & hub**: `Plugin[T]`, `HeartPlugin[T]`, `MonitorPlugin[T]`, `MonitorSnapshot` (includes `totalErrors`), `RateLimiterPlugin[T]`, `SessionHub` (`Broadcast`, `BroadcastShared`, `BroadcastAllShared`)
-- **Endpoints**: `QuickServer[T]` (`WithProtocolFactory`, `WithTransportAdapter`, `Start`, `Serve`, `Shutdown`), `QuickClient[T]`, `UdpServer[T]`, `UdpSession`, `UdpClient[T]`, `Fnv1a64`
+- **Endpoints**: `QuickServer[T]` (`WithDirectWrite`, `WithSessionFactory`, `WithProcessorFactory`, `WithProtocolFactory`, `WithTransportAdapter`, `Start`, `Serve`, `Shutdown`), `QuickClient[T]`, `UdpServer[T]`, `UdpSession`, `UdpClient[T]`, `Fnv1a64`
 
 ## Performance Baselines (0.1.0 -> 0.2.0)
 
