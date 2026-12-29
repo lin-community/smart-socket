@@ -112,6 +112,84 @@ def HijackedConn {
 			}
 		}
 	}
+
+	/// Splices up to `maxBytes` (`< 0` = until EOF) of live socket bytes directly from `self`
+	/// into `dst` (using kernel `TcpStream.SpliceTo` for `.Plain` -> `.Plain` and a bounded 32 KiB
+	/// chunked fallback for TLS / `CustomTransport`). Callers should flush any initial hijacked
+	/// `tail` bytes before calling `SpliceTo`.
+	pub fun SpliceTo(self, dst: HijackedConn, maxBytes: I64) -> I64 ! SocketError {
+		if maxBytes == 0 {
+			return .Ok(0)
+		}
+		match self {
+			.Plain(srcTcp, _) => match dst {
+				.Plain(dstTcp, _) => {
+					var s = srcTcp
+					var d = dstTcp
+					return SpliceTcp(var s, var d, maxBytes)
+				}
+				_ => {}
+			}
+			_ => {}
+		}
+		let srcRead: (List[U8], I64) -> I64 ! SocketError = match self {
+			.Plain(tcp, _) => {
+				let tBox = box tcp
+				(buf: List[U8], maxChunk: I64) => match (*tBox).Read(buf, maxChunk) {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(MapIoError(e, .Io))
+				}
+			}
+			.Tls(ts, _) => {
+				let sBox = box ts
+				(buf: List[U8], maxChunk: I64) => match (*sBox).Read(buf, maxChunk) {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(MapIoError(e, .Tls))
+				}
+			}
+			.Custom(ct, _) => ct.readInto
+		}
+		let dstWrite: (Slice[U8]) -> Unit ! SocketError = match dst {
+			.Plain(tcp, _) => {
+				let tBox = box tcp
+				(chunk: Slice[U8]) => {
+					var off: I64 = 0
+					for off < chunk.Len() {
+						match (*tBox).Write(chunk[off..chunk.Len()]) {
+							.Ok(n) => {
+								if n <= 0 {
+									return .Err(SocketError.New(.Io, "zero tcp write during splice"))
+								}
+								off += n
+							}
+							.Err(e) => return .Err(MapIoError(e, .Io))
+						}
+					}
+					.Ok(.())
+				}
+			}
+			.Tls(ts, _) => {
+				let sBox = box ts
+				(chunk: Slice[U8]) => {
+					var off: I64 = 0
+					for off < chunk.Len() {
+						match (*sBox).Write(chunk[off..chunk.Len()]) {
+							.Ok(n) => {
+								if n <= 0 {
+									return .Err(SocketError.New(.Tls, "zero tls write during splice"))
+								}
+								off += n
+							}
+							.Err(e) => return .Err(MapIoError(e, .Tls))
+						}
+					}
+					.Ok(.())
+				}
+			}
+			.Custom(ct, _) => ct.writeAll
+		}
+		SpliceFallback(maxBytes, srcRead, dstWrite)
+	}
 }
 
 enum HijackTransport {

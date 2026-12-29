@@ -545,6 +545,17 @@ def WriteBuffer {
 		.Coalesced(count, acks)
 	}
 
+	fun DrainPendingAcksFalse(self) {
+		let st = self.state
+		for true {
+			match (*st).queue.TryRecv() {
+				.Ok(it) => NotifyAck(it.ack, false)
+				.Empty => break
+				.Closed => break
+			}
+		}
+	}
+
 	/// Blocks until at least one item is ready (or queue closes), returning either a
 	/// zero-copy `.Single` payload or a `.Coalesced` batch written into `batchBuf`.
 	pub fun WaitAndDrainWriteBatch(self, var batchBuf: List[U8], var carry: ?WriteItem) -> WriteBatch {
@@ -555,6 +566,7 @@ def WriteBuffer {
 				.None => {}
 			}
 			carry = .None
+			self.DrainPendingAcksFalse()
 			return .Closed
 		}
 		let firstOpt = carry
@@ -568,6 +580,7 @@ def WriteBuffer {
 		}
 		if (*st).immediateClose.Load() {
 			NotifyAck(first.ack, false)
+			self.DrainPendingAcksFalse()
 			return .Closed
 		}
 		self.CoalesceFromFirst(first, var batchBuf, var carry)
@@ -582,6 +595,7 @@ def WriteBuffer {
 				.None => {}
 			}
 			carry = .None
+			self.DrainPendingAcksFalse()
 			return .Closed
 		}
 		let firstOpt = carry
@@ -593,6 +607,11 @@ def WriteBuffer {
 				.Empty => return .Closed
 				.Closed => return .Closed
 			}
+		}
+		if (*st).immediateClose.Load() {
+			NotifyAck(first.ack, false)
+			self.DrainPendingAcksFalse()
+			return .Closed
 		}
 		self.CoalesceFromFirst(first, var batchBuf, var carry)
 	}

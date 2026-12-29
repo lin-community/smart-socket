@@ -237,6 +237,7 @@ def[T] UdpServer[T] {
 			ch.Close()
 			wi += 1
 		}
+		(*rt).wg.Wait()
 		let active = (*rt).sessions.With { m =>
 			let out = List[UdpSession].New()
 			for _, s in *m {
@@ -251,12 +252,15 @@ def[T] UdpServer[T] {
 			if (*s.state).closed.CompareExchange(false, true) {
 				_ = (*rt).activeCount.FetchSub(1)
 				_ = (*(*rt).counters).activeSessions.FetchSub(1)
+				match (*rt).limiter {
+					.Some(rl) => rl.RemoveSession(s.Id())
+					.None => {}
+				}
 				let cb = (*rt).onClose
 				cb(s)
 			}
 			si += 1
 		}
-		(*rt).wg.Wait()
 	}
 
 	/// Returns the bound local UDP port (`0` before `Start`).
@@ -347,17 +351,48 @@ fun RemoveUdpSessionFromRuntime[T](rt: ^UdpServerRuntime[T], s: UdpSession) {
 	cb(s)
 }
 
+fun RollbackNewUdpSession[T](rt: ^UdpServerRuntime[T], remoteKey: String, sess: UdpSession) {
+	if (*sess.state).closed.CompareExchange(false, true) {
+		let removed = (*rt).sessions.With { m =>
+			match (*m).Get(remoteKey) {
+				.Some(cur) => if cur.Id() == sess.Id() {
+					_ = (*m).Delete(remoteKey)
+					true
+				} else {
+					false
+				}
+				.None => false
+			}
+		}
+		if removed {
+			_ = (*rt).activeCount.FetchSub(1)
+			_ = (*(*rt).counters).activeSessions.FetchSub(1)
+			_ = (*(*rt).counters).totalAccepted.FetchSub(1)
+			match (*rt).limiter {
+				.Some(rl) => rl.RemoveSession(sess.Id())
+				.None => {}
+			}
+		}
+	}
+}
+
 fun RunUdpWorker[T](rt: ^UdpServerRuntime[T], ch: Channel[UdpTask[T]]) {
 	for true {
+		if !(*rt).running.Load() {
+			break
+		}
 		match <-ch {
 			.None => break
 			.Some(task) => match task {
 				.Packet(sess, isNew, msg) => {
+					if !(*rt).running.Load() {
+						break
+					}
 					if isNew {
 						let onConn = (*rt).onConnect
 						onConn(sess)
 					}
-					if !sess.IsClosed() {
+					if !sess.IsClosed() && (*rt).running.Load() {
 						let onMsg = (*rt).onMessage
 						onMsg(sess, msg)
 					}
@@ -502,14 +537,7 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 				if !rl.AllowMessageAt(sess.Id(), now) {
 					_ = (*(*rt).counters).totalRejected.FetchAdd(1)
 					if isNew {
-						if (*sess.state).closed.CompareExchange(false, true) {
-							let removed = (*rt).sessions.With(m => (*m).Delete(remoteKey))
-							if removed {
-								_ = (*rt).activeCount.FetchSub(1)
-								_ = (*(*rt).counters).activeSessions.FetchSub(1)
-								_ = (*(*rt).counters).totalAccepted.FetchSub(1)
-							}
-						}
+						RollbackNewUdpSession(rt, remoteKey, sess)
 					}
 					continue
 				}
@@ -523,6 +551,9 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 			.Err(err) => {
 				_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
 				_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+				if isNew {
+					RollbackNewUdpSession(rt, remoteKey, sess)
+				}
 				let onErr = (*rt).onError
 				onErr(.Some(sess), err)
 				continue
@@ -535,6 +566,9 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 					let err = SocketError.New(.Protocol, "incomplete frame in udp datagram")
 					_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
 					_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+					if isNew {
+						RollbackNewUdpSession(rt, remoteKey, sess)
+					}
 					let onErr = (*rt).onError
 					onErr(.Some(sess), err)
 					continue
@@ -543,6 +577,9 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 			.Err(err) => {
 				_ = (*(*rt).counters).decodeErrors.FetchAdd(1)
 				_ = (*(*rt).counters).totalErrors.FetchAdd(1)
+				if isNew {
+					RollbackNewUdpSession(rt, remoteKey, sess)
+				}
 				let onErr = (*rt).onError
 				onErr(.Some(sess), err)
 				continue
@@ -557,17 +594,15 @@ fun RunUdpRecvLoop[T](rt: ^UdpServerRuntime[T]) {
 				.Full => {
 					_ = (*(*rt).counters).totalRejected.FetchAdd(1)
 					if isNew {
-						if (*sess.state).closed.CompareExchange(false, true) {
-							let removed = (*rt).sessions.With(m => (*m).Delete(remoteKey))
-							if removed {
-								_ = (*rt).activeCount.FetchSub(1)
-								_ = (*(*rt).counters).activeSessions.FetchSub(1)
-								_ = (*(*rt).counters).totalAccepted.FetchSub(1)
-							}
-						}
+						RollbackNewUdpSession(rt, remoteKey, sess)
 					}
 				}
-				.Closed => break
+				.Closed => {
+					if isNew {
+						RollbackNewUdpSession(rt, remoteKey, sess)
+					}
+					break
+				}
 			}
 		} else {
 			if isNew {

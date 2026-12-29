@@ -17,10 +17,10 @@ Requires Lin `>=0.22.0`. Add `smart-socket` to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.3" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.4" }
 ```
 
-Recent `0.2.3` updates align with `std.tls` 0.22 APIs and add in-place `mem.Move` compaction, `mem.Equal` `FindBytes`, and hoisted zero-copy `LengthField` decoding.
+Recent `0.2.4` updates align with official `Lin 0.22.0-rc.1`, add `HijackedConn.SpliceTo` / `SpliceTcp` zero-copy proxying alongside `WriteVectored*` and `SendFile`, harden `SwitchableProtocol` pipelined upgrades (including fast `PauseRead`/`ResumeRead`), drain pending `Flush` acks on immediate close, and roll back malformed first-packet UDP peers before session-table admission.
 
 ## Quick Start
 
@@ -57,7 +57,7 @@ See [`examples/echo_server.lin`](examples/echo_server.lin) and [`examples/length
 - **Errors & options**: `SocketErrorKind`, `SocketError`, `BackpressurePolicy`, `ServerOptions`, `UdpOptions`
 - **Zero-copy buffers**: `ReadBuffer` (`PeekLengthField`, `PeekSlice`, SIMD `FindByte` / `FindBytes`), `SharedBytes` (`FromOwned`, `FromSlice`, `FromString`), `WritePayload`, `WriteBatch`, `WriteBuffer` (`Enqueue`, `EnqueueOwned`, `EnqueueShared`, `EnqueueFlushAck`, `WaitAndDrainWriteBatch`, `TryDrainWriteBatch`)
 - **Protocols & upgrades**: `Protocol[T]`, `SwitchableProtocol[T]`, `DecodeLengthFramesZeroCopy`, `LengthFieldProtocol`, `DelimiterProtocol`, `FixedLengthProtocol`, `LineProtocol`, `IsValidUtf8Bytes`
-- **Sessions & transports**: `StateEvent`, `MessageProcessor[T]`, `Session` (`Write`, `WriteFlush`, `WriteOwned`, `WriteShared`, `Flush`, `PauseRead`, `ResumeRead`, lazy `SetAttachment` / `Attachment`, `Close`), `CustomTransport`
+- **Sessions & transports**: `StateEvent`, `MessageProcessor[T]`, `Session` (`Write`, `WriteFlush`, `WriteOwned`, `WriteShared`, `WriteVectored`, `WriteAllVectored`, `WriteVectoredPair`, `WriteVectoredHeadShared`, `WriteVectoredSegments`, `SendFile`, `Hijack`, `Flush`, `PauseRead`, `ResumeRead`, lazy `SetAttachment` / `Attachment`, `Close`), `HijackedConn` (`WriteVectored`, `WriteAllVectored`, `SendFile`, `SpliceTo`), `SpliceTcp`, `CustomTransport`
 - **Plugins & hub**: `Plugin[T]`, `HeartPlugin[T]`, `MonitorPlugin[T]`, `MonitorSnapshot` (includes `totalErrors`), `RateLimiterPlugin[T]`, `SessionHub` (`Broadcast`, `BroadcastShared`, `BroadcastAllShared`)
 - **Endpoints**: `QuickServer[T]` (`WithProtocolFactory`, `WithTransportAdapter`, `Start`, `Serve`, `Shutdown`), `QuickClient[T]`, `UdpServer[T]`, `UdpSession`, `UdpClient[T]`, `Fnv1a64`
 

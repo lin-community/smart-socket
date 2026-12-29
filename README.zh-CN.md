@@ -17,10 +17,10 @@
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.3" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.4" }
 ```
 
-`0.2.3` 已适配 `std.tls` 0.22 接口，并引入原地 `mem.Move` 压缩、`mem.Equal` `FindBytes` 与零拷贝 `LengthField` 解码优化。
+`0.2.4` 面向官方 `Lin 0.22.0-rc.1` 深度加固：在 `WriteVectored*` 与 `SendFile` 基础上新增 `HijackedConn.SpliceTo` / `SpliceTcp` 零拷贝代理转发，修复 `SwitchableProtocol` 流水线升级（含 `PauseRead`/`ResumeRead` 竞态）与即时关闭时的 `Flush` 唤醒，并在 UDP 首包解码失败时回滚会话防止伪造垃圾包耗尽 `maxSessions`。
 
 ## 快速开始
 
@@ -57,7 +57,7 @@ pub fun Main() {
 - **错误与配置**：`SocketErrorKind`、`SocketError`、`BackpressurePolicy`、`ServerOptions`、`UdpOptions`
 - **零拷贝缓冲**：`ReadBuffer`（`PeekLengthField`、`PeekSlice`、SIMD `FindByte` / `FindBytes`）、`SharedBytes`（`FromOwned`、`FromSlice`、`FromString`）、`WritePayload`、`WriteBatch`、`WriteBuffer`（`Enqueue`、`EnqueueOwned`、`EnqueueShared`、`EnqueueFlushAck`、`WaitAndDrainWriteBatch`、`TryDrainWriteBatch`）
 - **协议与升级**：`Protocol[T]`、`SwitchableProtocol[T]`、`DecodeLengthFramesZeroCopy`、`LengthFieldProtocol`、`DelimiterProtocol`、`FixedLengthProtocol`、`LineProtocol`、`IsValidUtf8Bytes`
-- **会话与传输层**：`StateEvent`、`MessageProcessor[T]`、`Session`（`Write`、`WriteFlush`、`WriteOwned`、`WriteShared`、`Flush`、`PauseRead`、`ResumeRead`、懒初始化 `SetAttachment` / `Attachment`、`Close`）、`CustomTransport`
+- **会话与传输层**：`StateEvent`、`MessageProcessor[T]`、`Session`（`Write`、`WriteFlush`、`WriteOwned`、`WriteShared`、`WriteVectored`、`WriteAllVectored`、`WriteVectoredPair`、`WriteVectoredHeadShared`、`WriteVectoredSegments`、`SendFile`、`Hijack`、`Flush`、`PauseRead`、`ResumeRead`、懒初始化 `SetAttachment` / `Attachment`、`Close`）、`HijackedConn`（`WriteVectored`、`WriteAllVectored`、`SendFile`、`SpliceTo`）、`SpliceTcp`、`CustomTransport`
 - **插件与广播**：`Plugin[T]`、`HeartPlugin[T]`、`MonitorPlugin[T]`、`MonitorSnapshot`（含 `totalErrors`）、`RateLimiterPlugin[T]`、`SessionHub`（`Broadcast`、`BroadcastShared`、`BroadcastAllShared`）
 - **启动器**：`QuickServer[T]`（`WithProtocolFactory`、`WithTransportAdapter`、`Start`、`Serve`、`Shutdown`）、`QuickClient[T]`、`UdpServer[T]`、`UdpSession`、`UdpClient[T]`、`Fnv1a64`
 

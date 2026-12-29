@@ -144,7 +144,7 @@ def ReadBuffer {
 		if self.readPos == self.buf.Len() {
 			self.buf.Clear()
 			self.readPos = 0
-		} else if self.buf.Len() + n > self.maxBytes || (self.readPos > 0 && self.readPos >= self.buf.Cap() / 2) {
+		} else if n > self.maxBytes - self.buf.Len() || (self.readPos > 0 && self.readPos >= self.buf.Cap() / 2) {
 			self.Compact()
 		}
 		self.buf.AppendSlice(data)
@@ -155,7 +155,9 @@ def ReadBuffer {
 		if self.readPos == self.buf.Len() {
 			self.buf.Clear()
 			self.readPos = 0
-		} else if self.readPos > 0 && (self.readPos >= self.buf.Cap() / 2 || self.buf.Len() + maxChunk > self.maxBytes) {
+		} else if self.readPos > 0 &&
+				(self.readPos >= self.buf.Cap() / 2 || self.buf.Len() >= self.maxBytes ||
+				(maxChunk > 0 && maxChunk > self.maxBytes - self.buf.Len())) {
 			self.Compact()
 		}
 		let avail = self.maxBytes - self.buf.Len()

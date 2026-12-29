@@ -103,6 +103,46 @@ pub fun SendFileTcp(var tcp: net.TcpStream, path: String, offset: I64, count: I6
 	}
 }
 
+/// Transfers up to `maxBytes` (`< 0` = until EOF) directly from `src` to `dst` using kernel
+/// `std.net.TcpStream.SpliceTo` (`splice(2)` on Linux, pooled fallback on macOS/Windows).
+pub fun SpliceTcp(var src: net.TcpStream, var dst: net.TcpStream, maxBytes: I64) -> I64 ! SocketError {
+	match src.SpliceTo(var dst, maxBytes) {
+		.Ok(n) => .Ok(n)
+		.Err(e) => .Err(MapIoError(e, .Io))
+	}
+}
+
+fun SpliceFallback(
+	maxBytes: I64,
+	readInto: (List[U8], I64) -> I64 ! SocketError,
+	writeAll: (Slice[U8]) -> Unit ! SocketError,
+) -> I64 ! SocketError {
+	if maxBytes == 0 {
+		return .Ok(0)
+	}
+	let chunkBuf = List[U8].WithCapacity(SENDFILE_FALLBACK_CHUNK)
+	var copied: I64 = 0
+	var remaining = maxBytes
+	for maxBytes < 0 || remaining > 0 {
+		let want = if maxBytes < 0 || remaining > SENDFILE_FALLBACK_CHUNK {
+			SENDFILE_FALLBACK_CHUNK
+		} else {
+			remaining
+		}
+		chunkBuf.Clear()
+		let n = try readInto(chunkBuf, want)
+		if n == 0 {
+			break
+		}
+		try writeAll(chunkBuf.AsSlice())
+		copied += n
+		if maxBytes > 0 {
+			remaining -= n
+		}
+	}
+	.Ok(copied)
+}
+
 /// Pure-Lin bounded chunked file streaming fallback (used by TLS and `CustomTransport` sessions).
 pub fun SendFileFallback(
 	path: String,
@@ -718,17 +758,19 @@ pub fun RunPlainSession[T](
 			if !WaitIfPaused(session) {
 				break
 			}
-			if (*readBuf).ReadableLen() > 0 {
-				if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
-					break
-				}
-				if (*st).paused.Load() {
-					continue
-				}
-			}
 		}
 		if (*st).closing.Load() || (*st).hijacked.Load() {
 			break
+		}
+		if (*readBuf).ReadableLen() > 0 {
+			let beforeLen = (*readBuf).ReadableLen()
+			if !DeliverDecodedMessages(session, readBuf, tr, protocol, plugins, processor) {
+				break
+			}
+			if (*st).paused.Load() || (*st).closing.Load() || (*st).hijacked.Load() ||
+					(*readBuf).ReadableLen() < beforeLen {
+				continue
+			}
 		}
 		match (*readBuf).ReadFromTcp(var rtcp, readChunk) {
 			.Ok(n) => {
