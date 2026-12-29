@@ -1,8 +1,12 @@
 //! Pluggable `CustomTransport` hook and Plain/TLS/Custom session I/O loops.
 //!
-//! - Plain TCP runs full-duplex reader + writer coroutines with zero-copy `.Single` writes.
-//! - TLS 1.3 (`std.tls`) and `CustomTransport` run single-owner protected I/O loops (`--race` clean).
+//! - Plain TCP runs full-duplex reader + writer coroutines with zero-copy `.Single`,
+//!   vectored `TcpStream.WriteAllVectored`, and kernel zero-copy `TcpStream.SendFile` writes.
+//! - TLS 1.3 (`std.tls`) and `CustomTransport` run single-owner protected I/O loops (`--race` clean)
+//!   with automatic sequential vectored and chunked file fallbacks.
 
+import std.fs
+import std.io
 import std.net
 import std.time
 import std.tls
@@ -16,6 +20,142 @@ pub struct CustomTransport {
 	pub writeAll: (Slice[U8]) -> Unit ! SocketError
 	pub setReadTimeoutMs: (I64) -> Unit
 	pub close: () -> Unit
+	/// Optional native vectored write hook; when `.None`, falls back to sequential `writeAll` per non-empty slice.
+	pub writeVectored: ?((Slice[Slice[U8]]) -> Unit ! SocketError) = .None
+}
+
+const SENDFILE_FALLBACK_CHUNK: I64 = 32_768
+
+fun MapIoError(err: io.IoError, fallbackKind: SocketErrorKind) -> SocketError {
+	match err.kind {
+		.TimedOut => SocketError.New(.Timeout, err.message)
+		.InvalidInput => SocketError.New(.InvalidInput, err.message)
+		_ => SocketError.New(fallbackKind, err.message)
+	}
+}
+
+/// Performs a single zero-copy vectored write directly to a TCP stream (`std.net.TcpStream.WriteVectored`).
+pub fun WriteVectoredTcp(var tcp: net.TcpStream, bufs: Slice[Slice[U8]]) -> I64 ! SocketError {
+	match tcp.WriteVectored(bufs) {
+		.Ok(n) => .Ok(n)
+		.Err(e) => .Err(MapIoError(e, .Io))
+	}
+}
+
+/// Writes all bytes across every slice in `bufs` to a TCP stream using kernel vectored I/O
+/// (`std.net.TcpStream.WriteAllVectored`), handling partial writes and >16-slice batches safely.
+pub fun WriteAllVectoredTcp(var tcp: net.TcpStream, bufs: Slice[Slice[U8]]) -> Unit ! SocketError {
+	match tcp.WriteAllVectored(bufs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapIoError(e, .Io))
+	}
+}
+
+/// Writes all non-empty slices in `bufs` sequentially over a `std.tls.Stream[net.TcpStream]`
+/// without concatenating large slices into one buffer.
+pub fun WriteAllVectoredTls(var stream: tls.Stream[net.TcpStream], bufs: Slice[Slice[U8]]) -> Unit ! SocketError {
+	var i: I64 = 0
+	for i < bufs.Len() {
+		let sl = bufs[i]
+		var off: I64 = 0
+		let total = sl.Len()
+		for off < total {
+			match stream.Write(sl[off..total]) {
+				.Ok(n) => {
+					if n <= 0 {
+						return .Err(SocketError.New(.Tls, "zero tls write"))
+					}
+					off += n
+				}
+				.Err(e) => return .Err(MapIoError(e, .Tls))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Writes all non-empty slices in `bufs` via `transport.writeVectored` when provided, or falls back
+/// to sequential `transport.writeAll` per non-empty slice without concatenating into one buffer.
+pub fun WriteAllVectoredCustom(transport: CustomTransport, bufs: Slice[Slice[U8]]) -> Unit ! SocketError {
+	match transport.writeVectored {
+		.Some(wv) => return wv(bufs)
+		.None => {}
+	}
+	let writeAll = transport.writeAll
+	var i: I64 = 0
+	for i < bufs.Len() {
+		let sl = bufs[i]
+		if sl.Len() > 0 {
+			try writeAll(sl)
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Transfers up to `count` bytes (`count < 0` = until EOF) from `path` starting at `offset` directly
+/// to `tcp` using kernel zero-copy `std.net.TcpStream.SendFile`.
+pub fun SendFileTcp(var tcp: net.TcpStream, path: String, offset: I64, count: I64) -> I64 ! SocketError {
+	match tcp.SendFile(path, offset, count) {
+		.Ok(n) => .Ok(n)
+		.Err(e) => .Err(MapIoError(e, .Io))
+	}
+}
+
+/// Pure-Lin bounded chunked file streaming fallback (used by TLS and `CustomTransport` sessions).
+pub fun SendFileFallback(
+	path: String,
+	offset: I64,
+	count: I64,
+	writeChunk: (Slice[U8]) -> Unit ! SocketError,
+) -> I64 ! SocketError {
+	if offset < 0 {
+		return .Err(SocketError.New(.InvalidInput, "sendfile offset must be >= 0"))
+	}
+	if path.Len() == 0 {
+		return .Err(SocketError.New(.InvalidInput, "sendfile path is empty"))
+	}
+	var file = match fs.File.Open(path) {
+		.Ok(f) => f
+		.Err(e) => return .Err(MapIoError(e, .Io))
+	}
+	defer {
+		file.Close()
+	}
+	if count == 0 {
+		return .Ok(0)
+	}
+	if offset > 0 {
+		match file.Seek(.Start(offset)) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapIoError(e, .Io))
+		}
+	}
+	let chunkBuf = List[U8].WithCapacity(SENDFILE_FALLBACK_CHUNK)
+	var sent: I64 = 0
+	var remaining = count
+	for count < 0 || remaining > 0 {
+		let want = if count < 0 || remaining > SENDFILE_FALLBACK_CHUNK {
+			SENDFILE_FALLBACK_CHUNK
+		} else {
+			remaining
+		}
+		chunkBuf.Clear()
+		let n = match file.Read(chunkBuf, want) {
+			.Ok(got) => got
+			.Err(e) => return .Err(MapIoError(e, .Io))
+		}
+		if n == 0 {
+			break
+		}
+		try writeChunk(chunkBuf.AsSlice())
+		sent += n
+		if count > 0 {
+			remaining -= n
+		}
+	}
+	.Ok(sent)
 }
 
 fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
@@ -96,6 +236,254 @@ fun WriteAllCustom(
 	}
 }
 
+fun WriteVectoredSegmentsTcp(
+	var tcp: net.TcpStream,
+	segs: List[WriteSegment],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
+	let nSegs = segs.Len()
+	if nSegs == 0 {
+		return true
+	}
+	if nSegs <= 16 {
+		var stackBufs: Array[Slice[U8], 16] = [
+			b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"",
+		]
+		var count: I64 = 0
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < nSegs {
+			let sl = segs[i].AsSlice()
+			if sl.Len() > 0 {
+				stackBufs[count] = sl
+				count += 1
+				total += sl.Len()
+			}
+			i += 1
+		}
+		if count == 0 {
+			return true
+		}
+		match tcp.WriteAllVectored(stackBufs[0..count]) {
+			.Ok(_) => {
+				wb.RecordSyscall(total)
+				match counters {
+					.Some(c) => {
+						_ = (*c).bytesOut.FetchAdd(total)
+					}
+					.None => {}
+				}
+				true
+			}
+			.Err(_) => false
+		}
+	} else {
+		let slices = List[Slice[U8]].WithCapacity(nSegs)
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < nSegs {
+			let sl = segs[i].AsSlice()
+			if sl.Len() > 0 {
+				slices.Push(sl)
+				total += sl.Len()
+			}
+			i += 1
+		}
+		if slices.Len() == 0 {
+			return true
+		}
+		match tcp.WriteAllVectored(slices.AsSlice()) {
+			.Ok(_) => {
+				wb.RecordSyscall(total)
+				match counters {
+					.Some(c) => {
+						_ = (*c).bytesOut.FetchAdd(total)
+					}
+					.None => {}
+				}
+				true
+			}
+			.Err(_) => false
+		}
+	}
+}
+
+fun WriteVectoredSegmentsTls(
+	var stream: tls.Stream[net.TcpStream],
+	segs: List[WriteSegment],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
+	var i: I64 = 0
+	for i < segs.Len() {
+		let sl = segs[i].AsSlice()
+		if sl.Len() > 0 {
+			if !WriteAllTlsStream(var stream, sl, wb, counters) {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+fun WriteVectoredSegmentsCustom(
+	transport: CustomTransport,
+	segs: List[WriteSegment],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
+	match transport.writeVectored {
+		.Some(wv) => {
+			let slices = List[Slice[U8]].WithCapacity(segs.Len())
+			var total: I64 = 0
+			var i: I64 = 0
+			for i < segs.Len() {
+				let sl = segs[i].AsSlice()
+				if sl.Len() > 0 {
+					slices.Push(sl)
+					total += sl.Len()
+				}
+				i += 1
+			}
+			if slices.Len() == 0 {
+				return true
+			}
+			match wv(slices.AsSlice()) {
+				.Ok(_) => {
+					wb.RecordSyscall(total)
+					match counters {
+						.Some(c) => {
+							_ = (*c).bytesOut.FetchAdd(total)
+						}
+						.None => {}
+					}
+					return true
+				}
+				.Err(_) => return false
+			}
+		}
+		.None => {}
+	}
+	let writeAll = transport.writeAll
+	var i: I64 = 0
+	for i < segs.Len() {
+		let sl = segs[i].AsSlice()
+		if sl.Len() > 0 {
+			if !WriteAllCustom(writeAll, sl, wb, counters) {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+fun FlushSinglePayloadTcp(
+	payload: WritePayload,
+	var tcp: net.TcpStream,
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
+	match payload {
+		.Empty => true
+		.Owned(buf) => if buf.Len() == 0 {
+			true
+		} else {
+			WriteAllTcpStream(var tcp, buf.AsSlice(), wb, counters)
+		}
+		.Shared(sh) => if sh.Len() == 0 {
+			true
+		} else {
+			WriteAllTcpStream(var tcp, sh.AsSlice(), wb, counters)
+		}
+		.Vectored(segs) => WriteVectoredSegmentsTcp(var tcp, segs, wb, counters)
+		.SendFile(path, offset, count) => match tcp.SendFile(path, offset, count) {
+			.Ok(sent) => {
+				if sent > 0 {
+					wb.RecordSyscall(sent)
+					match counters {
+						.Some(c) => {
+							_ = (*c).bytesOut.FetchAdd(sent)
+						}
+						.None => {}
+					}
+				}
+				true
+			}
+			.Err(_) => false
+		}
+	}
+}
+
+fun FlushSinglePayloadTls(
+	payload: WritePayload,
+	var stream: tls.Stream[net.TcpStream],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
+	match payload {
+		.Empty => true
+		.Owned(buf) => if buf.Len() == 0 {
+			true
+		} else {
+			WriteAllTlsStream(var stream, buf.AsSlice(), wb, counters)
+		}
+		.Shared(sh) => if sh.Len() == 0 {
+			true
+		} else {
+			WriteAllTlsStream(var stream, sh.AsSlice(), wb, counters)
+		}
+		.Vectored(segs) => WriteVectoredSegmentsTls(var stream, segs, wb, counters)
+		.SendFile(path, offset, count) => {
+			let sBox = box stream
+			let res = SendFileFallback(path, offset, count) { chunk =>
+				if WriteAllTlsStream(var *sBox, chunk, wb, counters) {
+					.Ok(.())
+				} else {
+					.Err(SocketError.New(.Tls, "tls sendfile fallback write failed"))
+				}
+			}
+			stream = *sBox
+			res.IsOk()
+		}
+	}
+}
+
+fun FlushSinglePayloadCustom(
+	payload: WritePayload,
+	transport: CustomTransport,
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
+	match payload {
+		.Empty => true
+		.Owned(buf) => if buf.Len() == 0 {
+			true
+		} else {
+			WriteAllCustom(transport.writeAll, buf.AsSlice(), wb, counters)
+		}
+		.Shared(sh) => if sh.Len() == 0 {
+			true
+		} else {
+			WriteAllCustom(transport.writeAll, sh.AsSlice(), wb, counters)
+		}
+		.Vectored(segs) => WriteVectoredSegmentsCustom(transport, segs, wb, counters)
+		.SendFile(path, offset, count) => {
+			let writeAll = transport.writeAll
+			let res = SendFileFallback(path, offset, count) { chunk =>
+				if WriteAllCustom(writeAll, chunk, wb, counters) {
+					.Ok(.())
+				} else {
+					.Err(SocketError.New(.Io, "custom transport sendfile fallback write failed"))
+				}
+			}
+			res.IsOk()
+		}
+	}
+}
+
 fun FlushBatchTcp(
 	batch: WriteBatch,
 	var tcp: net.TcpStream,
@@ -106,11 +494,7 @@ fun FlushBatchTcp(
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = if payload.Len() == 0 {
-				true
-			} else {
-				WriteAllTcpStream(var tcp, payload.AsSlice(), wb, counters)
-			}
+			let ok = FlushSinglePayloadTcp(payload, var tcp, wb, counters)
 			NotifyAck(ack, ok)
 			ok
 		}
@@ -136,11 +520,7 @@ fun FlushBatchTls(
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = if payload.Len() == 0 {
-				true
-			} else {
-				WriteAllTlsStream(var stream, payload.AsSlice(), wb, counters)
-			}
+			let ok = FlushSinglePayloadTls(payload, var stream, wb, counters)
 			NotifyAck(ack, ok)
 			ok
 		}
@@ -158,7 +538,7 @@ fun FlushBatchTls(
 
 fun FlushBatchCustom(
 	batch: WriteBatch,
-	writeAll: (Slice[U8]) -> Unit ! SocketError,
+	transport: CustomTransport,
 	batchBuf: List[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
@@ -166,11 +546,7 @@ fun FlushBatchCustom(
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = if payload.Len() == 0 {
-				true
-			} else {
-				WriteAllCustom(writeAll, payload.AsSlice(), wb, counters)
-			}
+			let ok = FlushSinglePayloadCustom(payload, transport, wb, counters)
 			NotifyAck(ack, ok)
 			ok
 		}
@@ -178,7 +554,7 @@ fun FlushBatchCustom(
 			let ok = if batchBuf.Len() == 0 {
 				true
 			} else {
-				WriteAllCustom(writeAll, batchBuf.AsSlice(), wb, counters)
+				WriteAllCustom(transport.writeAll, batchBuf.AsSlice(), wb, counters)
 			}
 			NotifyAcks(acks, ok)
 			ok
@@ -234,14 +610,13 @@ fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[
 			var batchBuf = List[U8].New()
 			var carry: ?WriteItem = .None
 			var drainOk = true
-			let writeAll = ct.writeAll
 			if !wb.IsImmediateClosed() {
 				for true {
 					let batch = wb.TryDrainWriteBatch(var batchBuf, var carry)
 					match batch {
 						.Closed => break
 						_ => {
-							if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+							if !FlushBatchCustom(batch, ct, batchBuf, wb, counters) {
 								drainOk = false
 								break
 							}
@@ -638,7 +1013,6 @@ pub fun RunCustomSession[T](
 	setTimeout(pollMs)
 
 	let readInto = transport.readInto
-	let writeAll = transport.writeAll
 	let closeFn = transport.close
 
 	if !AttachHijackSession(st) {
@@ -674,7 +1048,7 @@ pub fun RunCustomSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+					if !FlushBatchCustom(batch, transport, batchBuf, wb, counters) {
 						(*st).closed.Store(true)
 						wb.CloseImmediate()
 						break
@@ -763,7 +1137,7 @@ pub fun RunCustomSession[T](
 				match batch {
 					.Closed => break
 					_ => {
-						if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+						if !FlushBatchCustom(batch, transport, batchBuf, wb, counters) {
 							drainOk = false
 							break
 						}
@@ -794,7 +1168,7 @@ pub fun RunCustomSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchCustom(batch, writeAll, batchBuf, wb, counters) {
+					if !FlushBatchCustom(batch, transport, batchBuf, wb, counters) {
 						break
 					}
 				}

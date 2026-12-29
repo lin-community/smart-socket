@@ -254,3 +254,49 @@ fun TestUdpOptionsAndFnv1a64(t: ^testing.Test) {
 	t.Equal(h1, h2)
 	t.Assert(h1 != Fnv1a64("127.0.0.1:50001"))
 }
+
+@Test
+fun TestWriteBufferVectoredZeroCopyDirectOnly(t: ^testing.Test) {
+	let wb = WriteBuffer.New(16, 65_536, .Block)
+	var head = List[U8].New()
+	head.AppendSlice(b"HDR:")
+	var body = List[U8].New()
+	body.AppendSlice(b"BODY-PAYLOAD")
+	_ = t.AssertOk(wb.EnqueueVectoredPair(var head, var body, false))
+
+	var head2 = List[U8].New()
+	head2.AppendSlice(b"H2:")
+	let shBody = SharedBytes.FromString("SHARED-BODY")
+	_ = t.AssertOk(wb.EnqueueVectoredHeadShared(var head2, shBody, false))
+
+	// Vectored items MUST stay `.Single(.Vectored(...))` and NEVER copy into `batchBuf`.
+	var batchBuf = List[U8].New()
+	var carry: ?WriteItem = .None
+	match wb.TryDrainWriteBatch(var batchBuf, var carry) {
+		.Single(payload, _ack) => {
+			t.Assert(payload.IsDirectOnly())
+			t.Equal(payload.Len(), 16)
+			t.Equal(batchBuf.Len(), 0)
+			let flattened = List[U8].New()
+			payload.AppendTo(flattened)
+			t.Equal(String.FromBytes(flattened.AsSlice()), "HDR:BODY-PAYLOAD")
+		}
+		_ => t.Fail("expected first vectored item as WriteBatch.Single")
+	}
+	match wb.TryDrainWriteBatch(var batchBuf, var carry) {
+		.Single(payload, _ack) => {
+			t.Assert(payload.IsDirectOnly())
+			t.Equal(payload.Len(), 14)
+			t.Equal(batchBuf.Len(), 0)
+			let flattened = List[U8].New()
+			payload.AppendTo(flattened)
+			t.Equal(String.FromBytes(flattened.AsSlice()), "H2:SHARED-BODY")
+		}
+		_ => t.Fail("expected second vectored item as WriteBatch.Single")
+	}
+
+	// Empty slices passed to EnqueueVectored return Ok(0) without enqueuing.
+	let empties: Array[Slice[U8], 2] = [b"", b""]
+	t.Equal(t.AssertOk(wb.EnqueueVectored(empties.AsSlice(), true)), 0)
+	t.Equal(wb.QueueLen(), 0)
+}

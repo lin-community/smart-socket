@@ -1,0 +1,438 @@
+//! Loopback network tests for zero-copy vectored writes (`WriteVectored` / `WriteAllVectored` /
+//! `WriteVectoredPair` / `WriteVectoredHeadShared` / `WriteVectoredSegments`) and `SendFile`
+//! across Plain TCP, `HijackedConn`, and `CustomTransport` fallbacks.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.fs
+import std.net
+import std.testing
+import std.time
+
+fun ReadExactVectored(var tcp: net.TcpStream, want: I64) -> List[U8] ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(5_000))
+	let out = List[U8].WithCapacity(want)
+	for out.Len() < want {
+		let rem = want - out.Len()
+		let step = if rem > 32_768 { 32_768 } else { rem }
+		match tcp.Read(out, step) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err("unexpected eof after " + out.Len().ToString() + "/" + want.ToString())
+				}
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(out)
+}
+
+fun MakeDeterministicPattern(size: I64, seed: U8) -> List[U8] {
+	let buf = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		buf.Push((i * 31 + seed as I64 & 0x7F) as U8)
+		i += 1
+	}
+	buf
+}
+
+@Test
+fun TestTcpWriteVectoredHeaderBodyAndPartialWriteSafety(t: ^testing.Test) {
+	// Raw passthrough protocol: accumulates bytes on server side via a raw TcpListener + QuickClient
+	// OR uses QuickServer with LengthFieldProtocol framing header + body in separate slices!
+	let proto = LengthFieldProtocol(4, false, 1_048_576)
+	let rxFrames = Channel[List[U8]].New(8)
+	let srvProc = MessageProcessor[List[U8]].FromHandler { _s, msg =>
+		_ = rxFrames.TrySend(msg)
+	}
+	var server = QuickServer[List[U8]].New(proto, srvProc)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	var client = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler { _s, _m => })
+	let sess = t.AssertOk(client.Connect("127.0.0.1:" + server.Port().ToString()))
+
+	// 1. WriteVectored with 4-byte length header + empty slice + body (header+body multi-slice write)
+	let body1 = b"HEADER-PLUS-BODY-VECTORED"
+	let hdr1 = List[U8].WithCapacity(4)
+	let n1 = body1.Len()
+	hdr1.Push(((n1 >> 24) & 0xFF) as U8)
+	hdr1.Push(((n1 >> 16) & 0xFF) as U8)
+	hdr1.Push(((n1 >> 8) & 0xFF) as U8)
+	hdr1.Push((n1 & 0xFF) as U8)
+	let slices1: Array[Slice[U8], 3] = [hdr1.AsSlice(), b"", body1]
+	let enq1 = t.AssertOk(sess.WriteVectored(slices1.AsSlice()))
+	t.Equal(enq1, 4 + n1)
+
+	// 2. WriteVectoredPair (zero-copy owned head + owned body)
+	var hdr2 = List[U8].WithCapacity(4)
+	var body2 = MakeDeterministicPattern(32_768, 7u8)
+	let n2 = body2.Len()
+	hdr2.Push(((n2 >> 24) & 0xFF) as U8)
+	hdr2.Push(((n2 >> 16) & 0xFF) as U8)
+	hdr2.Push(((n2 >> 8) & 0xFF) as U8)
+	hdr2.Push((n2 & 0xFF) as U8)
+	let expected2 = MakeDeterministicPattern(32_768, 7u8)
+	_ = t.AssertOk(sess.WriteVectoredPair(var hdr2, var body2))
+
+	// 3. WriteVectoredHeadShared (zero-copy owned head + immutable SharedBytes body)
+	let sharedBody = SharedBytes.FromString("SHARED-ZERO-COPY-BODY")
+	var hdr3 = List[U8].WithCapacity(4)
+	let n3 = sharedBody.Len()
+	hdr3.Push(((n3 >> 24) & 0xFF) as U8)
+	hdr3.Push(((n3 >> 16) & 0xFF) as U8)
+	hdr3.Push(((n3 >> 8) & 0xFF) as U8)
+	hdr3.Push((n3 & 0xFF) as U8)
+	_ = t.AssertOk(sess.WriteVectoredHeadShared(var hdr3, sharedBody))
+
+	// 4. WriteVectoredSegments with 20 slices (>16 OS iovec batch limit) totaling 512 KiB
+	//    to prove partial-write safety across mid-slice boundaries and multi-batch writev!
+	let chunkSize: I64 = 26_214
+	let numChunks: I64 = 20
+	let totalLarge = chunkSize * numChunks
+	var segs = List[WriteSegment].WithCapacity(numChunks + 1)
+	let hdr4 = List[U8].WithCapacity(4)
+	hdr4.Push(((totalLarge >> 24) & 0xFF) as U8)
+	hdr4.Push(((totalLarge >> 16) & 0xFF) as U8)
+	hdr4.Push(((totalLarge >> 8) & 0xFF) as U8)
+	hdr4.Push((totalLarge & 0xFF) as U8)
+	segs.Push(.Owned(hdr4))
+	var ci: I64 = 0
+	for ci < numChunks {
+		let p = MakeDeterministicPattern(chunkSize, (ci + 13) as U8)
+		if ci % 2 == 0 {
+			segs.Push(.Owned(p))
+		} else {
+			var pm = p
+			segs.Push(.Shared(SharedBytes.FromOwned(var pm)))
+		}
+		ci += 1
+	}
+	_ = t.AssertOk(sess.WriteVectoredSegments(var segs))
+	_ = t.AssertOk(sess.Flush(5_000))
+
+	// Verify frame 1
+	let got1 = match rxFrames.RecvTimeoutMs(5_000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("missing frame 1")
+			client.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	t.Equal(String.FromBytes(got1.AsSlice()), "HEADER-PLUS-BODY-VECTORED")
+
+	// Verify frame 2 byte-for-byte
+	let got2 = match rxFrames.RecvTimeoutMs(5_000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("missing frame 2")
+			client.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	t.Equal(got2.Len(), expected2.Len())
+	var idx: I64 = 0
+	for idx < expected2.Len() {
+		if got2[idx] != expected2[idx] {
+			t.Fail("frame 2 mismatch at " + idx.ToString())
+			break
+		}
+		idx += 1
+	}
+
+	// Verify frame 3
+	let got3 = match rxFrames.RecvTimeoutMs(5_000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("missing frame 3")
+			client.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	t.Equal(String.FromBytes(got3.AsSlice()), "SHARED-ZERO-COPY-BODY")
+
+	// Verify 512 KiB 20-segment frame 4 byte-for-byte
+	let got4 = match rxFrames.RecvTimeoutMs(5_000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("missing frame 4")
+			client.Close()
+			server.Shutdown()
+			return
+		}
+	}
+	t.Equal(got4.Len(), totalLarge)
+	ci = 0
+	for ci < numChunks {
+		let wantChunk = MakeDeterministicPattern(chunkSize, (ci + 13) as U8)
+		let base = ci * chunkSize
+		var j: I64 = 0
+		for j < chunkSize {
+			if got4[base + j] != wantChunk[j] {
+				t.Fail("frame 4 mismatch at chunk " + ci.ToString() + " off " + j.ToString())
+				ci = numChunks
+				break
+			}
+			j += 1
+		}
+		ci += 1
+	}
+
+	// 4 vectored writes -> at most 4 syscalls recorded (single WriteAllVectored per frame!)
+	t.Assert(sess.WriteSyscalls() <= 4, "expected <= 4 vectored write syscalls")
+	t.Equal(sess.BytesOut(), 4 + n1 + (4 + n2) + (4 + n3) + (4 + totalLarge))
+
+	client.Close()
+	server.Shutdown()
+}
+
+@Test
+fun TestTcpSendFileAndHijackedWriteAllVectored(t: ^testing.Test) {
+	// Create a temporary file with deterministic 96 KiB payload.
+	let tmpPath = "/tmp/smart_socket_sendfile_test.bin"
+	let fileData = MakeDeterministicPattern(98_304, 29u8)
+	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
+	defer {
+		_ = fs.Remove(tmpPath)
+	}
+
+	// 1. Plain TCP Session: header via WriteOwned + slice [1024..66560] via Session.SendFile + trailing marker
+	let sliceOff: I64 = 1024
+	let sliceLen: I64 = 65_536
+	let proto = DelimiterProtocol(b"\n", 1024)
+	let srvProc = MessageProcessor[List[U8]].FromHandler { s, msg =>
+		let cmd = String.FromBytes(msg.AsSlice())
+		if cmd == "GETFILE" {
+			var head = List[U8].New()
+			head.AppendSlice(b"FILE-HDR:")
+			_ = s.WriteOwned(var head)
+			_ = s.SendFile(tmpPath, sliceOff, sliceLen)
+			var tail = List[U8].New()
+			tail.AppendSlice(b":FILE-END")
+			_ = s.WriteOwned(var tail)
+		}
+	}
+	var server = QuickServer[List[U8]].New(proto, srvProc)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	let reqBufs: Array[Slice[U8], 2] = [b"GET", b"FILE\n"]
+	_ = t.AssertOk(WriteAllVectoredTcp(var cli, reqBufs.AsSlice()))
+
+	let totalExpected = 9 + sliceLen + 9
+	let rx = t.AssertOk(ReadExactVectored(var cli, totalExpected))
+	t.Equal(String.FromBytes(rx.AsSlice()[0..9]), "FILE-HDR:")
+	t.Equal(String.FromBytes(rx.AsSlice()[9 + sliceLen..totalExpected]), ":FILE-END")
+	var k: I64 = 0
+	for k < sliceLen {
+		if rx[9 + k] != fileData[sliceOff + k] {
+			t.Fail("SendFile byte mismatch at " + k.ToString())
+			break
+		}
+		k += 1
+	}
+
+	// Send a second request on the SAME keep-alive TCP connection after SendFile to prove stream stays healthy!
+	_ = t.AssertOk(WriteAllVectoredTcp(var cli, reqBufs.AsSlice()))
+	let rx2 = t.AssertOk(ReadExactVectored(var cli, totalExpected))
+	t.Equal(String.FromBytes(rx2.AsSlice()[0..9]), "FILE-HDR:")
+	t.Equal(String.FromBytes(rx2.AsSlice()[9 + sliceLen..totalExpected]), ":FILE-END")
+	cli.Close()
+	server.Shutdown()
+
+	// 2. HijackedConn.WriteAllVectored + HijackedConn.SendFile on Plain TCP
+	let hjCh = Channel[HijackedConn].New(1)
+	var hjSrv = QuickServer[List[U8]].New(
+		DelimiterProtocol(b"\n", 1024),
+		MessageProcessor[List[U8]].FromHandler { s, _msg =>
+			var sm = s
+			match sm.Hijack() {
+				.Ok(hc) => {
+					_ = hjCh.TrySend(hc)
+				}
+				.Err(_) => {}
+			}
+		},
+	)
+	_ = t.AssertOk(hjSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(hjSrv.Start())
+	let hjAddr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + hjSrv.Port().ToString()))
+	var hjCli = t.AssertOk(net.TcpStream.Connect(hjAddr))
+	let goBufs: Array[Slice[U8], 1] = [b"GO\n"]
+	_ = t.AssertOk(WriteAllVectoredTcp(var hjCli, goBufs.AsSlice()))
+
+	let hc = match hjCh.RecvTimeoutMs(3_000) {
+		.Ok(c) => c
+		_ => {
+			t.Fail("missing hijacked conn")
+			hjCli.Close()
+			hjSrv.Shutdown()
+			return
+		}
+	}
+	let hjHdr: Array[Slice[U8], 2] = [b"HJ:", b"OK:"]
+	_ = t.AssertOk(hc.WriteAllVectored(hjHdr.AsSlice()))
+	let hjSent = t.AssertOk(hc.SendFile(tmpPath, 0, 4096))
+	t.Equal(hjSent, 4096)
+
+	let hjGot = t.AssertOk(ReadExactVectored(var hjCli, 6 + 4096))
+	t.Equal(String.FromBytes(hjGot.AsSlice()[0..6]), "HJ:OK:")
+	var i: I64 = 0
+	for i < 4096 {
+		if hjGot[6 + i] != fileData[i] {
+			t.Fail("HijackedConn SendFile mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+	match hc {
+		.Plain(tcp, _) => {
+			var tc = tcp
+			tc.Close()
+		}
+		_ => {}
+	}
+	hjCli.Close()
+	hjSrv.Shutdown()
+}
+
+@Test
+fun TestWriteVectoredAndSendFileCustomTransportFallback(t: ^testing.Test) {
+	let tmpPath = "/tmp/smart_socket_custom_sendfile_test.bin"
+	let fileData = MakeDeterministicPattern(40_000, 51u8)
+	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
+	defer {
+		_ = fs.Remove(tmpPath)
+	}
+
+	// 1. Default CustomTransport (writeVectored = .None): sequential fallback for both WriteVectoredPair & SendFile.
+	let writeCalls = box atomic.I64.New(0)
+	var srv1 = QuickServer[List[U8]].New(
+		DelimiterProtocol(b"\n", 1024),
+		MessageProcessor[List[U8]].FromHandler { s, _msg =>
+			var h = List[U8].New()
+			h.AppendSlice(b"CUSTOM-HDR:")
+			var b = List[U8].New()
+			b.AppendSlice(b"CUSTOM-BODY:")
+			_ = s.WriteVectoredPair(var h, var b)
+			_ = s.SendFile(tmpPath, 100, 10_000)
+		},
+	).WithTransportAdapter { tcp =>
+		let tBox = box tcp
+		.Ok(CustomTransport{
+			readInto: (buf, maxChunk) => match (*tBox).Read(buf, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => .Err(MapIoError(e, .Io))
+			}
+			writeAll: (data) => {
+				_ = (*writeCalls).FetchAdd(1)
+				var off: I64 = 0
+				for off < data.Len() {
+					match (*tBox).Write(data[off..data.Len()]) {
+						.Ok(n) => {
+							if n <= 0 {
+								return .Err(SocketError.New(.Io, "zero write"))
+							}
+							off += n
+						}
+						.Err(e) => return .Err(MapIoError(e, .Io))
+					}
+				}
+				.Ok(.())
+			}
+			setReadTimeoutMs: (ms) => {
+				let d = if ms > 0 {
+					time.Duration.FromMillis(ms)
+				} else {
+					time.Duration.Zero()
+				}
+				(*tBox).SetReadTimeout(d)
+			}
+			close: () => (*tBox).Close()
+		})
+	}
+	_ = t.AssertOk(srv1.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv1.Start())
+
+	let addr1 = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + srv1.Port().ToString()))
+	var cli1 = t.AssertOk(net.TcpStream.Connect(addr1))
+	let go1: Array[Slice[U8], 1] = [b"GO\n"]
+	_ = t.AssertOk(WriteAllVectoredTcp(var cli1, go1.AsSlice()))
+
+	let rx1 = t.AssertOk(ReadExactVectored(var cli1, 23 + 10_000))
+	t.Equal(String.FromBytes(rx1.AsSlice()[0..23]), "CUSTOM-HDR:CUSTOM-BODY:")
+	var i: I64 = 0
+	for i < 10_000 {
+		if rx1[23 + i] != fileData[100 + i] {
+			t.Fail("CustomTransport SendFile fallback mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+	// Header + Body + File chunk -> at least 3 writeAll calls (no heap concatenation of header+body!)
+	t.Assert((*writeCalls).Load() >= 3)
+	cli1.Close()
+	srv1.Shutdown()
+
+	// 2. CustomTransport with explicit `writeVectored` hook installed receives multi-slice directly!
+	let vectoredHookSlices = box atomic.I64.New(0)
+	var srv2 = QuickServer[List[U8]].New(
+		DelimiterProtocol(b"\n", 1024),
+		MessageProcessor[List[U8]].FromHandler { s, _msg =>
+			let parts: Array[Slice[U8], 3] = [b"A:", b"B:", b"C"]
+			_ = s.WriteAllVectored(parts.AsSlice())
+		},
+	).WithTransportAdapter { tcp =>
+		let tBox = box tcp
+		.Ok(CustomTransport{
+			readInto: (buf, maxChunk) => match (*tBox).Read(buf, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => .Err(MapIoError(e, .Io))
+			}
+			writeAll: (data) => match (*tBox).Write(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(MapIoError(e, .Io))
+			}
+			setReadTimeoutMs: (ms) => {
+				let d = if ms > 0 {
+					time.Duration.FromMillis(ms)
+				} else {
+					time.Duration.Zero()
+				}
+				(*tBox).SetReadTimeout(d)
+			}
+			close: () => (*tBox).Close()
+			writeVectored: .Some(bufs => {
+				_ = (*vectoredHookSlices).FetchAdd(bufs.Len())
+				WriteAllVectoredTcp(var *tBox, bufs)
+			})
+		})
+	}
+	_ = t.AssertOk(srv2.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv2.Start())
+
+	let addr2 = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + srv2.Port().ToString()))
+	var cli2 = t.AssertOk(net.TcpStream.Connect(addr2))
+	_ = t.AssertOk(WriteAllVectoredTcp(var cli2, go1.AsSlice()))
+	let rx2 = t.AssertOk(ReadExactVectored(var cli2, 5))
+	t.Equal(String.FromBytes(rx2.AsSlice()), "A:B:C")
+	t.Equal((*vectoredHookSlices).Load(), 3)
+	cli2.Close()
+	srv2.Shutdown()
+
+	// 3. SendFileFallback error cases
+	let badOff = SendFileFallback(tmpPath, -1, 10, _c => .Ok(.()))
+	t.Equal(t.AssertErr(badOff).kind, .InvalidInput)
+	let badPath = SendFileFallback("", 0, 10, _c => .Ok(.()))
+	t.Equal(t.AssertErr(badPath).kind, .InvalidInput)
+	let missing = SendFileFallback("/tmp/does_not_exist_smart_socket_99999.bin", 0, 10, _c => .Ok(.()))
+	t.Assert(missing.IsErr())
+}

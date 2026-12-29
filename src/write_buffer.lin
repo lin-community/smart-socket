@@ -48,30 +48,104 @@ def SharedBytes {
 	}
 }
 
-/// Outbound frame payload representation enabling zero-copy single-frame writes.
-pub enum WritePayload {
-	Empty
+/// Immutable or uniquely owned buffer segment inside a zero-copy vectored write.
+pub enum WriteSegment {
 	Owned(List[U8])
 	Shared(SharedBytes)
 }
 
-def WritePayload {
-	/// Returns the byte length of this payload (`0` for `.Empty`).
+def WriteSegment {
+	/// Returns the byte length of this segment.
 	@NoGC
 	pub fun Len(self) -> I64 {
 		match self {
-			.Empty => 0
 			.Owned(buf) => buf.Len()
 			.Shared(sh) => sh.Len()
 		}
 	}
 
-	/// Returns a read-only slice view of this payload.
+	/// Returns a read-only slice view of this segment.
+	pub fun AsSlice(self) -> Slice[U8] {
+		match self {
+			.Owned(buf) => buf.AsSlice()
+			.Shared(sh) => sh.AsSlice()
+		}
+	}
+}
+
+/// Outbound frame payload representation enabling zero-copy single-frame, vectored, and file writes.
+pub enum WritePayload {
+	Empty
+	Owned(List[U8])
+	Shared(SharedBytes)
+	Vectored(List[WriteSegment])
+	SendFile(String, I64, I64)
+}
+
+def WritePayload {
+	/// Returns the byte length of this payload (`0` for `.Empty`, requested count for `.SendFile` if > 0).
+	pub fun Len(self) -> I64 {
+		match self {
+			.Empty => 0
+			.Owned(buf) => buf.Len()
+			.Shared(sh) => sh.Len()
+			.Vectored(segs) => {
+				var total: I64 = 0
+				var i: I64 = 0
+				for i < segs.Len() {
+					total += segs[i].Len()
+					i += 1
+				}
+				total
+			}
+			.SendFile(_path, _offset, count) => if count > 0 { count } else { 0 }
+		}
+	}
+
+	/// Returns `true` for payloads written directly via vectored I/O or `sendfile` without coalescing into `batchBuf`.
+	@NoGC
+	pub fun IsDirectOnly(self) -> Bool {
+		match self {
+			.Vectored(_) => true
+			.SendFile(_, _, _) => true
+			_ => false
+		}
+	}
+
+	/// Returns a read-only slice view of this payload (for single contiguous payloads).
 	pub fun AsSlice(self) -> Slice[U8] {
 		match self {
 			.Empty => b""
 			.Owned(buf) => buf.AsSlice()
 			.Shared(sh) => sh.AsSlice()
+			.Vectored(segs) => if segs.Len() == 1 {
+				segs[0].AsSlice()
+			} else {
+				b""
+			}
+			.SendFile(_, _, _) => b""
+		}
+	}
+
+	/// Appends all in-memory bytes of this payload into `out` (used by legacy batch wrappers).
+	pub fun AppendTo(self, out: List[U8]) {
+		match self {
+			.Empty => {}
+			.Owned(buf) => if buf.Len() > 0 {
+				out.AppendSlice(buf.AsSlice())
+			}
+			.Shared(sh) => if sh.Len() > 0 { out.AppendSlice(sh.AsSlice()) }
+			.Vectored(segs) => {
+				var i: I64 = 0
+				for i < segs.Len() {
+					let sl = segs[i].AsSlice()
+					if sl.Len() > 0 {
+						out.AppendSlice(sl)
+					}
+					i += 1
+				}
+			}
+			.SendFile(_, _, _) => {}
 		}
 	}
 }
@@ -256,6 +330,135 @@ def WriteBuffer {
 		self.EnqueueItem(WriteItem{ payload: .Shared(shared); flush: flush; ack: .None })
 	}
 
+	/// Copies non-empty slices into owned segments and enqueues them as a single atomic vectored write.
+	///
+	/// Preserves slice boundaries so the TCP writer submits them via `std.net.TcpStream.WriteAllVectored`.
+	/// Returns total bytes enqueued (`0` if all slices are empty).
+	pub fun EnqueueVectored(self, bufs: Slice[Slice[U8]], flush: Bool) -> I64 ! SocketError {
+		if (*self.state).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		var total: I64 = 0
+		var nonEmpty: I64 = 0
+		var i: I64 = 0
+		for i < bufs.Len() {
+			let n = bufs[i].Len()
+			if n > 0 {
+				total += n
+				nonEmpty += 1
+			}
+			i += 1
+		}
+		if nonEmpty == 0 {
+			return .Ok(0)
+		}
+		if nonEmpty == 1 {
+			i = 0
+			for i < bufs.Len() {
+				let sl = bufs[i]
+				if sl.Len() > 0 {
+					let copy = List[U8].WithCapacity(sl.Len())
+					copy.AppendSlice(sl)
+					try self.EnqueueItem(WriteItem{ payload: .Owned(copy); flush: flush; ack: .None })
+					return .Ok(total)
+				}
+				i += 1
+			}
+		}
+		let segs = List[WriteSegment].WithCapacity(nonEmpty)
+		i = 0
+		for i < bufs.Len() {
+			let sl = bufs[i]
+			if sl.Len() > 0 {
+				let copy = List[U8].WithCapacity(sl.Len())
+				copy.AppendSlice(sl)
+				segs.Push(.Owned(copy))
+			}
+			i += 1
+		}
+		try self.EnqueueItem(WriteItem{ payload: .Vectored(segs); flush: flush; ack: .None })
+		.Ok(total)
+	}
+
+	/// Takes ownership of `segments` and enqueues them as a zero-copy vectored write.
+	pub fun EnqueueVectoredSegments(self, var segments: List[WriteSegment], flush: Bool) -> Unit ! SocketError {
+		if (*self.state).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < segments.Len() {
+			total += segments[i].Len()
+			i += 1
+		}
+		if total == 0 {
+			return .Ok(.())
+		}
+		self.EnqueueItem(WriteItem{ payload: .Vectored(segments); flush: flush; ack: .None })
+	}
+
+	/// Takes ownership of `first` and `second` (e.g. HTTP header + body) and enqueues them as a
+	/// zero-copy 2-slice vectored write without concatenating the two buffers.
+	pub fun EnqueueVectoredPair(self, var first: List[U8], var second: List[U8], flush: Bool) -> Unit ! SocketError {
+		if (*self.state).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		let n1 = first.Len()
+		let n2 = second.Len()
+		if n1 == 0 && n2 == 0 {
+			return .Ok(.())
+		}
+		if n1 == 0 {
+			return self.EnqueueItem(WriteItem{ payload: .Owned(second); flush: flush; ack: .None })
+		}
+		if n2 == 0 {
+			return self.EnqueueItem(WriteItem{ payload: .Owned(first); flush: flush; ack: .None })
+		}
+		let segs = List[WriteSegment].WithCapacity(2)
+		segs.Push(.Owned(first))
+		segs.Push(.Owned(second))
+		self.EnqueueItem(WriteItem{ payload: .Vectored(segs); flush: flush; ack: .None })
+	}
+
+	/// Takes ownership of `head` and pairs it with an immutable `SharedBytes` body as a zero-copy vectored write.
+	pub fun EnqueueVectoredHeadShared(self, var head: List[U8], body: SharedBytes, flush: Bool) -> Unit ! SocketError {
+		if (*self.state).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		let n1 = head.Len()
+		let n2 = body.Len()
+		if n1 == 0 && n2 == 0 {
+			return .Ok(.())
+		}
+		if n1 == 0 {
+			return self.EnqueueItem(WriteItem{ payload: .Shared(body); flush: flush; ack: .None })
+		}
+		if n2 == 0 {
+			return self.EnqueueItem(WriteItem{ payload: .Owned(head); flush: flush; ack: .None })
+		}
+		let segs = List[WriteSegment].WithCapacity(2)
+		segs.Push(.Owned(head))
+		segs.Push(.Shared(body))
+		self.EnqueueItem(WriteItem{ payload: .Vectored(segs); flush: flush; ack: .None })
+	}
+
+	/// Enqueues a kernel zero-copy `sendfile` (or chunked TLS/custom fallback) in strict FIFO write order.
+	pub fun EnqueueSendFile(self, path: String, offset: I64, count: I64) -> Unit ! SocketError {
+		if (*self.state).queueClosed.Load() {
+			return .Err(SocketError.New(.Closed, "write queue is closed"))
+		}
+		if path.Len() == 0 {
+			return .Err(SocketError.New(.InvalidInput, "sendfile path is empty"))
+		}
+		if offset < 0 {
+			return .Err(SocketError.New(.InvalidInput, "sendfile offset must be >= 0"))
+		}
+		if count == 0 {
+			return .Ok(.())
+		}
+		self.EnqueueItem(WriteItem{ payload: .SendFile(path, offset, count); flush: true; ack: .None })
+	}
+
 	/// Enqueues a zero-byte flush sentinel carrying an acknowledgement channel.
 	pub fun EnqueueFlushAck(self, ch: Channel[Bool]) -> Unit ! SocketError {
 		let st = self.state
@@ -271,7 +474,7 @@ def WriteBuffer {
 
 	fun CoalesceFromFirst(self, first: WriteItem, var batchBuf: List[U8], var carry: ?WriteItem) -> WriteBatch {
 		let st = self.state
-		if first.flush {
+		if first.flush || first.payload.IsDirectOnly() {
 			return .Single(first.payload, first.ack)
 		}
 		let firstLen = first.payload.Len()
@@ -285,7 +488,7 @@ def WriteBuffer {
 			.None => return .Single(first.payload, first.ack)
 		}
 		let secondLen = second.payload.Len()
-		if firstLen > 0 && firstLen + secondLen > (*st).batchMaxBytes {
+		if second.payload.IsDirectOnly() || (firstLen > 0 && firstLen + secondLen > (*st).batchMaxBytes) {
 			carry = .Some(second)
 			return .Single(first.payload, first.ack)
 		}
@@ -318,7 +521,8 @@ def WriteBuffer {
 			match (*st).queue.TryRecv() {
 				.Ok(next) => {
 					let nextLen = next.payload.Len()
-					if batchBuf.Len() > 0 && batchBuf.Len() + nextLen > (*st).batchMaxBytes {
+					if next.payload.IsDirectOnly() ||
+							(batchBuf.Len() > 0 && batchBuf.Len() + nextLen > (*st).batchMaxBytes) {
 						carry = .Some(next)
 						break
 					}
@@ -399,9 +603,7 @@ def WriteBuffer {
 			.Closed => 0
 			.Single(payload, ack) => {
 				batchBuf.Clear()
-				if payload.Len() > 0 {
-					batchBuf.AppendSlice(payload.AsSlice())
-				}
+				payload.AppendTo(batchBuf)
 				NotifyAck(ack, true)
 				1
 			}
@@ -418,9 +620,7 @@ def WriteBuffer {
 			.Closed => 0
 			.Single(payload, ack) => {
 				batchBuf.Clear()
-				if payload.Len() > 0 {
-					batchBuf.AppendSlice(payload.AsSlice())
-				}
+				payload.AppendTo(batchBuf)
 				NotifyAck(ack, true)
 				1
 			}
