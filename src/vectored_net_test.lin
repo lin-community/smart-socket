@@ -195,7 +195,8 @@ fun TestTcpWriteVectoredHeaderBodyAndPartialWriteSafety(t: ^testing.Test) {
 @Test
 fun TestTcpSendFileAndHijackedWriteAllVectored(t: ^testing.Test) {
 	// Create a temporary file with deterministic 96 KiB payload.
-	let tmpPath = "/tmp/smart_socket_sendfile_test.bin"
+	let tmpDir = t.TempDir()
+	let tmpPath = tmpDir + "/smart_socket_sendfile_test.bin"
 	let fileData = MakeDeterministicPattern(98_304, 29u8)
 	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
 	defer {
@@ -306,7 +307,8 @@ fun TestTcpSendFileAndHijackedWriteAllVectored(t: ^testing.Test) {
 
 @Test
 fun TestWriteVectoredAndSendFileCustomTransportFallback(t: ^testing.Test) {
-	let tmpPath = "/tmp/smart_socket_custom_sendfile_test.bin"
+	let tmpDir = t.TempDir()
+	let tmpPath = tmpDir + "/smart_socket_custom_sendfile_test.bin"
 	let fileData = MakeDeterministicPattern(40_000, 51u8)
 	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
 	defer {
@@ -433,6 +435,6 @@ fun TestWriteVectoredAndSendFileCustomTransportFallback(t: ^testing.Test) {
 	t.Equal(t.AssertErr(badOff).kind, .InvalidInput)
 	let badPath = SendFileFallback("", 0, 10, _c => .Ok(.()))
 	t.Equal(t.AssertErr(badPath).kind, .InvalidInput)
-	let missing = SendFileFallback("/tmp/does_not_exist_smart_socket_99999.bin", 0, 10, _c => .Ok(.()))
+	let missing = SendFileFallback(tmpDir + "/does_not_exist_smart_socket_99999.bin", 0, 10, _c => .Ok(.()))
 	t.Assert(missing.IsErr())
 }
