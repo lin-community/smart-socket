@@ -52,7 +52,21 @@ def MonitorSnapshot: Eq {
 	}
 }
 
-/// Lock-free atomic counter block backing `MonitorPlugin`.
+const MONITOR_SHARD_COUNT: I64 = 64
+
+struct CounterShard {
+	messagesIn: atomic.I64
+	messagesOut: atomic.I64
+	bytesIn: atomic.I64
+	bytesOut: atomic.I64
+	pad0: I64
+	pad1: I64
+	pad2: I64
+	pad3: I64
+}
+
+/// Lock-free atomic counter block backing `MonitorPlugin` with 64 cache-line-padded shards
+/// for hot per-packet counters (`messagesIn`, `messagesOut`, `bytesIn`, `bytesOut`).
 pub struct MonitorCounters {
 	pub activeSessions: atomic.I64
 	pub totalAccepted: atomic.I64
@@ -64,11 +78,27 @@ pub struct MonitorCounters {
 	pub droppedWrites: atomic.I64
 	pub decodeErrors: atomic.I64
 	pub totalErrors: atomic.I64
+	shards: List[^CounterShard] = List[^CounterShard].New()
 }
 
 def MonitorCounters {
-	/// Allocates a zero-initialized boxed counter block.
+	/// Allocates a zero-initialized boxed counter block with 64 cache-line-padded hot shards.
 	pub fun New() -> ^MonitorCounters {
+		let shards = List[^CounterShard].WithCapacity(MONITOR_SHARD_COUNT)
+		var i: I64 = 0
+		for i < MONITOR_SHARD_COUNT {
+			shards.Push(box CounterShard{
+				messagesIn: atomic.I64.New(0)
+				messagesOut: atomic.I64.New(0)
+				bytesIn: atomic.I64.New(0)
+				bytesOut: atomic.I64.New(0)
+				pad0: 0
+				pad1: 0
+				pad2: 0
+				pad3: 0
+			})
+			i += 1
+		}
 		box MonitorCounters{
 			activeSessions: atomic.I64.New(0)
 			totalAccepted: atomic.I64.New(0)
@@ -80,20 +110,96 @@ def MonitorCounters {
 			droppedWrites: atomic.I64.New(0)
 			decodeErrors: atomic.I64.New(0)
 			totalErrors: atomic.I64.New(0)
+			shards: shards
 		}
 	}
 
-	/// Reads all counters atomically with zero heap allocation (`0 B/op`, `0 allocs/op`).
+	/// Returns the cache-line-isolated hot counter shard for `sessionId`, if sharding is enabled.
+	@NoGC
+	fun ShardFor(self, sessionId: I64) -> ?^CounterShard {
+		if self.shards.Len() == MONITOR_SHARD_COUNT {
+			return .Some(self.shards[sessionId & MONITOR_SHARD_COUNT - 1])
+		}
+		.None
+	}
+
+	/// Adds `delta` to the sharded `messagesIn` counter for `sessionId`.
+	@NoGC
+	fun AddMessagesIn(self, sessionId: I64, delta: I64) {
+		if delta == 0 {
+			return
+		}
+		if self.shards.Len() == MONITOR_SHARD_COUNT {
+			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).messagesIn.FetchAdd(delta)
+		} else {
+			_ = self.messagesIn.FetchAdd(delta)
+		}
+	}
+
+	/// Adds `delta` to the sharded `messagesOut` counter for `sessionId`.
+	@NoGC
+	fun AddMessagesOut(self, sessionId: I64, delta: I64) {
+		if delta == 0 {
+			return
+		}
+		if self.shards.Len() == MONITOR_SHARD_COUNT {
+			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).messagesOut.FetchAdd(delta)
+		} else {
+			_ = self.messagesOut.FetchAdd(delta)
+		}
+	}
+
+	/// Adds `delta` to the sharded `bytesIn` counter for `sessionId`.
+	@NoGC
+	fun AddBytesIn(self, sessionId: I64, delta: I64) {
+		if delta == 0 {
+			return
+		}
+		if self.shards.Len() == MONITOR_SHARD_COUNT {
+			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).bytesIn.FetchAdd(delta)
+		} else {
+			_ = self.bytesIn.FetchAdd(delta)
+		}
+	}
+
+	/// Adds `delta` to the sharded `bytesOut` counter for `sessionId`.
+	@NoGC
+	fun AddBytesOut(self, sessionId: I64, delta: I64) {
+		if delta == 0 {
+			return
+		}
+		if self.shards.Len() == MONITOR_SHARD_COUNT {
+			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).bytesOut.FetchAdd(delta)
+		} else {
+			_ = self.bytesOut.FetchAdd(delta)
+		}
+	}
+
+	/// Reads all counters atomically (summing across all 64 shards) with zero heap allocation (`0 B/op`, `0 allocs/op`).
 	@NoGC
 	pub fun Snapshot(self) -> MonitorSnapshot {
+		var msgsIn = self.messagesIn.Load()
+		var msgsOut = self.messagesOut.Load()
+		var bIn = self.bytesIn.Load()
+		var bOut = self.bytesOut.Load()
+		let nShards = self.shards.Len()
+		var i: I64 = 0
+		for i < nShards {
+			let sh = self.shards[i]
+			msgsIn += (*sh).messagesIn.Load()
+			msgsOut += (*sh).messagesOut.Load()
+			bIn += (*sh).bytesIn.Load()
+			bOut += (*sh).bytesOut.Load()
+			i += 1
+		}
 		MonitorSnapshot{
 			activeSessions: self.activeSessions.Load()
 			totalAccepted: self.totalAccepted.Load()
 			totalRejected: self.totalRejected.Load()
-			messagesIn: self.messagesIn.Load()
-			messagesOut: self.messagesOut.Load()
-			bytesIn: self.bytesIn.Load()
-			bytesOut: self.bytesOut.Load()
+			messagesIn: msgsIn
+			messagesOut: msgsOut
+			bytesIn: bIn
+			bytesOut: bOut
 			droppedWrites: self.droppedWrites.Load()
 			decodeErrors: self.decodeErrors.Load()
 			totalErrors: self.totalErrors.Load()
@@ -120,18 +226,7 @@ def[T] MonitorPlugin[T] {
 	/// Returns a zero-allocation snapshot of all counters.
 	@NoGC
 	pub fun Snapshot(self) -> MonitorSnapshot {
-		MonitorSnapshot{
-			activeSessions: (*self.counters).activeSessions.Load()
-			totalAccepted: (*self.counters).totalAccepted.Load()
-			totalRejected: (*self.counters).totalRejected.Load()
-			messagesIn: (*self.counters).messagesIn.Load()
-			messagesOut: (*self.counters).messagesOut.Load()
-			bytesIn: (*self.counters).bytesIn.Load()
-			bytesOut: (*self.counters).bytesOut.Load()
-			droppedWrites: (*self.counters).droppedWrites.Load()
-			decodeErrors: (*self.counters).decodeErrors.Load()
-			totalErrors: (*self.counters).totalErrors.Load()
-		}
+		(*self.counters).Snapshot()
 	}
 
 	/// Records an accepted session.
@@ -201,8 +296,8 @@ def[T] MonitorPlugin[T] {
 		let c = self.counters
 		Plugin[T]{
 			shouldAccept: (_addr: String) => true
-			preProcess: (_s: Session, _msg: T) => {
-				_ = (*c).messagesIn.FetchAdd(1)
+			preProcess: (s: Session, _msg: T) => {
+				(*c).AddMessagesIn(s.Id(), 1)
 				true
 			}
 			onStateEvent: (_s: Session, ev: StateEvent) => {

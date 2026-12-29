@@ -281,18 +281,7 @@ def[T] UdpServer[T] {
 	/// Returns a zero-allocation snapshot of server-wide atomic counters.
 	@NoGC
 	pub fun Snapshot(self) -> MonitorSnapshot {
-		MonitorSnapshot{
-			activeSessions: (*self.counters).activeSessions.Load()
-			totalAccepted: (*self.counters).totalAccepted.Load()
-			totalRejected: (*self.counters).totalRejected.Load()
-			messagesIn: (*self.counters).messagesIn.Load()
-			messagesOut: (*self.counters).messagesOut.Load()
-			bytesIn: (*self.counters).bytesIn.Load()
-			bytesOut: (*self.counters).bytesOut.Load()
-			droppedWrites: (*self.counters).droppedWrites.Load()
-			decodeErrors: (*self.counters).decodeErrors.Load()
-			totalErrors: (*self.counters).totalErrors.Load()
-		}
+		(*self.counters).Snapshot()
 	}
 
 	/// Broadcasts an immutable `SharedBytes` payload to all currently active virtual sessions.

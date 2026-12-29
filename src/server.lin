@@ -38,6 +38,8 @@ struct ServerRuntime[T] {
 	sessions: Mutex[Map[I64, ActiveSessionEntry[T]]]
 	wg: sync.WaitGroup
 	idleStop: Channel[Bool]
+	coarseNowMs: ^atomic.I64
+	hasCoarseClock: Bool
 }
 
 /// High-level chainable TCP/TLS/CustomTransport long-connection server.
@@ -163,18 +165,7 @@ def[T] QuickServer[T] {
 	/// Returns a zero-allocation snapshot of server-wide atomic counters.
 	@NoGC
 	pub fun Monitor(self) -> MonitorSnapshot {
-		MonitorSnapshot{
-			activeSessions: (*self.counters).activeSessions.Load()
-			totalAccepted: (*self.counters).totalAccepted.Load()
-			totalRejected: (*self.counters).totalRejected.Load()
-			messagesIn: (*self.counters).messagesIn.Load()
-			messagesOut: (*self.counters).messagesOut.Load()
-			bytesIn: (*self.counters).bytesIn.Load()
-			bytesOut: (*self.counters).bytesOut.Load()
-			droppedWrites: (*self.counters).droppedWrites.Load()
-			decodeErrors: (*self.counters).decodeErrors.Load()
-			totalErrors: (*self.counters).totalErrors.Load()
-		}
+		(*self.counters).Snapshot()
 	}
 
 	/// Returns the server's shared atomic counter block (for wiring a `MonitorPlugin`).
@@ -227,6 +218,8 @@ def[T] QuickServer[T] {
 			sessions: Mutex[Map[I64, ActiveSessionEntry[T]]].New(Map[I64, ActiveSessionEntry[T]].New())
 			wg: sync.WaitGroup.New()
 			idleStop: Channel[Bool].New(1)
+			coarseNowMs: box atomic.I64.New(NowMs())
+			hasCoarseClock: self.opts.EffectiveIdleScanMs() > 0
 		}
 		self.rt = .Some(runtime)
 		.Ok(.())
@@ -327,6 +320,7 @@ fun RunIdleScanner[T](rt: ^ServerRuntime[T], scanMs: I64) {
 			out
 		}
 		let now = NowMs()
+		(*(*rt).coarseNowMs).Store(now)
 		var i: I64 = 0
 		for i < snapshot.Len() {
 			let entry = snapshot[i]
@@ -409,6 +403,9 @@ fun RunAcceptLoop[T](rt: ^ServerRuntime[T], listener: net.TcpListener) {
 			if isTls { .None } else { .Some(stream) },
 			.Some((*rt).counters),
 		)
+		if (*rt).hasCoarseClock {
+			session.AttachCoarseClock((*rt).coarseNowMs)
+		}
 		(*rt).sessions.With { m =>
 			(*m).Set(sid, ActiveSessionEntry[T]{ session: session; processor: (*rt).processor })
 		}

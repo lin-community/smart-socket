@@ -222,6 +222,7 @@ struct HijackSlot {
 	claimed: Bool
 	handedOff: Bool
 	terminated: Bool
+	handoffCh: ?Channel[HijackedConn ! SocketError]
 }
 
 /// Application message handler and lifecycle callback bundle (struct-of-closures).
@@ -248,6 +249,10 @@ struct SessionState {
 	remoteAddr: String
 	isTls: Bool
 	directWrite: Bool
+	trackReadIdle: Bool
+	trackWriteIdle: Bool
+	useCoarseReadClock: Bool
+	useCoarseWriteClock: Bool
 	closed: atomic.Bool
 	closing: atomic.Bool
 	hijacked: atomic.Bool
@@ -257,6 +262,7 @@ struct SessionState {
 	lastWriteMs: atomic.I64
 	readIdleFired: atomic.Bool
 	writeIdleFired: atomic.Bool
+	coarseNowMs: ?^atomic.I64
 	wb: WriteBuffer
 	tcp: ?net.TcpStream
 	attachments: Mutex[?Map[String, String]]
@@ -268,8 +274,115 @@ struct SessionState {
 	directOut: ?^DirectOutState
 	readBufRef: ?^ReadBuffer
 	counters: ?^MonitorCounters
+	counterShard: ?^CounterShard
 	hijackMu: Mutex[HijackSlot]
-	handoffCh: Channel[HijackedConn ! SocketError]
+}
+
+@Inline
+@NoGC
+fun RecordCounterMessagesIn(counters: ?^MonitorCounters, shard: ?^CounterShard, delta: I64) {
+	if delta <= 0 {
+		return
+	}
+	match shard {
+		.Some(sh) => {
+			_ = (*sh).messagesIn.FetchAdd(delta)
+		}
+		.None => match counters {
+			.Some(c) => {
+				_ = (*c).messagesIn.FetchAdd(delta)
+			}
+			.None => {}
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun RecordCounterMessagesOut(counters: ?^MonitorCounters, shard: ?^CounterShard, delta: I64) {
+	if delta <= 0 {
+		return
+	}
+	match shard {
+		.Some(sh) => {
+			_ = (*sh).messagesOut.FetchAdd(delta)
+		}
+		.None => match counters {
+			.Some(c) => {
+				_ = (*c).messagesOut.FetchAdd(delta)
+			}
+			.None => {}
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun RecordCounterBytesIn(counters: ?^MonitorCounters, shard: ?^CounterShard, delta: I64) {
+	if delta <= 0 {
+		return
+	}
+	match shard {
+		.Some(sh) => {
+			_ = (*sh).bytesIn.FetchAdd(delta)
+		}
+		.None => match counters {
+			.Some(c) => {
+				_ = (*c).bytesIn.FetchAdd(delta)
+			}
+			.None => {}
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun RecordCounterBytesOut(counters: ?^MonitorCounters, shard: ?^CounterShard, delta: I64) {
+	if delta <= 0 {
+		return
+	}
+	match shard {
+		.Some(sh) => {
+			_ = (*sh).bytesOut.FetchAdd(delta)
+		}
+		.None => match counters {
+			.Some(c) => {
+				_ = (*c).bytesOut.FetchAdd(delta)
+			}
+			.None => {}
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun TouchWriteTimestamp(st: ^SessionState) {
+	if !(*st).trackWriteIdle {
+		return
+	}
+	let now = if (*st).useCoarseWriteClock {
+		match (*st).coarseNowMs {
+			.Some(clk) => (*clk).Load()
+			.None => NowMs()
+		}
+	} else {
+		NowMs()
+	}
+	if (*st).lastWriteMs.Load() != now {
+		(*st).lastWriteMs.Store(now)
+	}
+	if (*st).writeIdleFired.Load() {
+		(*st).writeIdleFired.Store(false)
+	}
+}
+
+fun DeliverHijackResult(chOpt: ?Channel[HijackedConn ! SocketError], res: HijackedConn ! SocketError) {
+	match chOpt {
+		.Some(ch) => {
+			_ = ch.TrySend(res)
+		}
+		.None => {}
+	}
 }
 
 /// Coroutine-safe handle to an active TCP, TLS, or custom-transport session.
@@ -287,14 +400,28 @@ def Session {
 		tcp: ?net.TcpStream,
 		counters: ?^MonitorCounters,
 	) -> Session {
-		let now = NowMs()
+		let trackReadIdle = opts.readIdleMs > 0
+		let trackWriteIdle = opts.writeIdleMs > 0
+		let now = if trackReadIdle || trackWriteIdle {
+			NowMs()
+		} else {
+			0
+		}
 		let wb = WriteBuffer.New(opts.writeQueueCap, opts.writeBatchMaxBytes, opts.backpressure)
 		let nullRaw: atomic.Ptr[U8] = atomic.Ptr.Null()
+		let shard: ?^CounterShard = match counters {
+			.Some(c) => (*c).ShardFor(id)
+			.None => .None
+		}
 		let st = box SessionState{
 			id: id
 			remoteAddr: remoteAddr
 			isTls: isTls
 			directWrite: opts.directWrite
+			trackReadIdle: trackReadIdle
+			trackWriteIdle: trackWriteIdle
+			useCoarseReadClock: opts.readIdleMs >= 500
+			useCoarseWriteClock: opts.writeIdleMs >= 500
 			closed: atomic.Bool.New(false)
 			closing: atomic.Bool.New(false)
 			hijacked: atomic.Bool.New(false)
@@ -304,6 +431,7 @@ def Session {
 			lastWriteMs: atomic.I64.New(now)
 			readIdleFired: atomic.Bool.New(false)
 			writeIdleFired: atomic.Bool.New(false)
+			coarseNowMs: .None
 			wb: wb
 			tcp: tcp
 			attachments: Mutex[?Map[String, String]].New(.None)
@@ -315,6 +443,7 @@ def Session {
 			directOut: .None
 			readBufRef: .None
 			counters: counters
+			counterShard: shard
 			hijackMu: Mutex[HijackSlot].New(HijackSlot{
 				attached: false
 				inCallback: false
@@ -323,10 +452,15 @@ def Session {
 				claimed: false
 				handedOff: false
 				terminated: false
+				handoffCh: .None
 			})
-			handoffCh: Channel[HijackedConn ! SocketError].New(1)
 		}
 		Session{ state: st }
+	}
+
+	/// Attaches the server's coarse idle-scanner clock (used only when idle threshold >= 500ms).
+	fun AttachCoarseClock(self, clock: ^atomic.I64) {
+		(*self.state).coarseNowMs = .Some(clock)
 	}
 
 	/// Returns the unique numeric identifier of this session.
@@ -366,7 +500,7 @@ def Session {
 	/// external coroutine. Returns `.Err(.Closed)` on double-hijack or hijack-after-close.
 	pub fun Hijack(var self) -> HijackedConn ! SocketError {
 		let st = self.state
-		let claim: ?struct(HijackTransport, List[U8]) ! SocketError = (*st).hijackMu.With { slot =>
+		let claim: struct(?struct(HijackTransport, List[U8]), ?Channel[HijackedConn ! SocketError]) ! SocketError = (*st).hijackMu.With { slot =>
 			if (*slot).claimed {
 				return .Err(SocketError.New(.Closed, "session already hijacked"))
 			}
@@ -388,26 +522,34 @@ def Session {
 						(*slot).handedOff = true
 						(*slot).transport = .None
 						(*slot).readBufPtr = .None
-						return .Ok(.Some(.(tr, tail)))
+						return .Ok(.(.Some(.(tr, tail)), .None))
 					}
 					.None => {}
 				}
 			}
-			.Ok(.None)
+			let ch = Channel[HijackedConn ! SocketError].New(1)
+			(*slot).handoffCh = .Some(ch)
+			.Ok(.(.None, .Some(ch)))
 		}
 		match claim {
 			.Err(e) => .Err(e)
-			.Ok(immediateOpt) => match immediateOpt {
-				.Some(pair) => {
-					let .(tr, tail) = pair
-					FinalizeHijackInCallback(st, tr, tail)
-				}
-				.None => {
-					(*st).wb.CloseQueue()
-					_ = (*st).pauseWake.TrySend(true)
-					match <-(*st).handoffCh {
-						.Some(res) => res
-						.None => .Err(SocketError.New(.Closed, "hijack handoff channel closed"))
+			.Ok(outcome) => {
+				let .(immediateOpt, chOpt) = outcome
+				match immediateOpt {
+					.Some(pair) => {
+						let .(tr, tail) = pair
+						FinalizeHijackInCallback(st, tr, tail)
+					}
+					.None => {
+						(*st).wb.CloseQueue()
+						_ = (*st).pauseWake.TrySend(true)
+						match chOpt {
+							.Some(ch) => match <-ch {
+								.Some(res) => res
+								.None => .Err(SocketError.New(.Closed, "hijack handoff channel closed"))
+							}
+							.None => .Err(SocketError.New(.Closed, "hijack handoff channel unavailable"))
+						}
 					}
 				}
 			}
@@ -435,17 +577,12 @@ def Session {
 	fun HandleWriteResult(self, res: Unit ! SocketError) -> Unit ! SocketError {
 		match res {
 			.Ok(_) => {
-				if (*self.state).directWrite {
-					(*self.state).hasAsyncWrites.Store(true)
+				let st = self.state
+				if (*st).directWrite {
+					(*st).hasAsyncWrites.Store(true)
 				}
-				(*self.state).lastWriteMs.Store(NowMs())
-				(*self.state).writeIdleFired.Store(false)
-				match (*self.state).counters {
-					.Some(c) => {
-						_ = (*c).messagesOut.FetchAdd(1)
-					}
-					.None => {}
-				}
+				TouchWriteTimestamp(st)
+				RecordCounterMessagesOut((*st).counters, (*st).counterShard, 1)
 				.Ok(.())
 			}
 			.Err(e) => {
@@ -927,18 +1064,28 @@ def Session {
 		(*self.state).wb.QueueLen()
 	}
 
-	/// Records inbound activity timestamp and optional byte counter.
+	/// Records inbound activity timestamp (when idle tracking is enabled) and sharded byte counter.
 	@NoGC
 	pub fun MarkRead(self, nBytes: I64) {
-		(*self.state).lastReadMs.Store(NowMs())
-		(*self.state).readIdleFired.Store(false)
-		if nBytes > 0 {
-			match (*self.state).counters {
-				.Some(c) => {
-					_ = (*c).bytesIn.FetchAdd(nBytes)
+		let st = self.state
+		if (*st).trackReadIdle {
+			let now = if (*st).useCoarseReadClock {
+				match (*st).coarseNowMs {
+					.Some(clk) => (*clk).Load()
+					.None => NowMs()
 				}
-				.None => {}
+			} else {
+				NowMs()
 			}
+			if (*st).lastReadMs.Load() != now {
+				(*st).lastReadMs.Store(now)
+			}
+			if (*st).readIdleFired.Load() {
+				(*st).readIdleFired.Store(false)
+			}
+		}
+		if nBytes > 0 {
+			RecordCounterBytesIn((*st).counters, (*st).counterShard, nBytes)
 		}
 	}
 
@@ -1077,12 +1224,7 @@ fun DeliverDecodedMessages[T](
 		match decFn(var *readBuf) {
 			.Ok(optMsg) => match optMsg {
 				.Some(msg) => {
-					match (*st).counters {
-						.Some(c) => {
-							_ = (*c).messagesIn.FetchAdd(1)
-						}
-						.None => {}
-					}
+					RecordCounterMessagesIn((*st).counters, (*st).counterShard, 1)
 					if !EnterHijackCallback(st, tr, readBuf) {
 						return false
 					}
@@ -1131,12 +1273,7 @@ fun DeliverDecodedMessages[T](
 
 fun FlushBatchedMessagesIn(st: ^SessionState, count: I64) {
 	if count > 0 {
-		match (*st).counters {
-			.Some(c) => {
-				_ = (*c).messagesIn.FetchAdd(count)
-			}
-			.None => {}
-		}
+		RecordCounterMessagesIn((*st).counters, (*st).counterShard, count)
 	}
 }
 

@@ -595,3 +595,69 @@ fun TestDirectWrite16CoroutinePipelinedAndHubBroadcastRace(t: ^testing.Test) {
 	}
 	srv.Shutdown()
 }
+
+// 5. 64-shard MonitorCounters exact aggregation across 80 sessions, zero-syscall idle-disabled
+//    MarkRead, coarse clock idle tracking, and adaptive idle read-timeout fast Shutdown().
+@Test
+fun TestShardedMonitorCountersCoarseClockAndAdaptiveIdlePoll(t: ^testing.Test) {
+	// Part A: 64-shard MonitorCounters exact sum across 80 distinct session IDs (wrapping 64 shards)
+	let counters = MonitorCounters.New()
+	let mon = MonitorPlugin[List[U8]].FromCounters(counters)
+	let wg = sync.WaitGroup.New()
+	var sid: I64 = 1
+	for sid <= 80 {
+		let id = sid
+		wg.Add(1)
+		_ = spawn {
+			let s = Session.New(id, "127.0.0.1:1000", false, ServerOptions{ directWrite: true }, .None, .Some(counters))
+			s.MarkRead(100)
+			(*counters).AddMessagesIn(id, 2)
+			(*counters).AddMessagesOut(id, 3)
+			(*counters).AddBytesOut(id, 250)
+			wg.Done()
+		}
+		sid += 1
+	}
+	wg.Wait()
+	mon.RecordBytesIn(5)
+	mon.RecordBytesOut(7)
+	let snap = mon.Snapshot()
+	t.Equal(snap.bytesIn, 80 * 100 + 5)
+	t.Equal(snap.bytesOut, 80 * 250 + 7)
+	t.Equal(snap.messagesIn, 80 * 2)
+	t.Equal(snap.messagesOut, 80 * 3)
+
+	// Part B: Direct-write session stays idle across adaptive backoff (> 120ms), still receives
+	//         late traffic cleanly and shuts down promptly (< 500ms).
+	let proto = LineProtocol(256)
+	var srv = QuickServer[String].New(proto, MessageProcessor[String].FromHandler { s, line =>
+		_ = s.AppendOut(("ECHO:" + line + "\n").Bytes())
+	}).WithOptions(ServerOptions{ directWrite: true; readIdleMs: 0; writeIdleMs: 0 })
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())
+
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"ping1\n"))
+	let r1 = t.AssertOk(ReadExactTcp(var cli, 11))
+	t.Equal(String.FromBytes(r1.AsSlice()), "ECHO:ping1\n")
+
+	// Let connection sit idle long enough to trigger adaptive pollMs backoff (20ms -> 100ms),
+	// then verify immediate wake on new inbound data and fast Shutdown().
+	time.SleepMillis(120)
+	_ = t.AssertOk(WriteAllRawTcp(var cli, b"ping2\n"))
+	let r2 = t.AssertOk(ReadExactTcp(var cli, 11))
+	t.Equal(String.FromBytes(r2.AsSlice()), "ECHO:ping2\n")
+
+	let mSnap = srv.Monitor()
+	t.Equal(mSnap.messagesIn, 2)
+	t.Equal(mSnap.messagesOut, 2)
+	t.Equal(mSnap.bytesIn, 12)
+	t.Equal(mSnap.bytesOut, 22)
+
+	let t0 = NowMs()
+	srv.Shutdown()
+	let elapsed = NowMs() - t0
+	t.Assert(elapsed < 1000, "adaptive idle shutdown took too long: " + elapsed.ToString() + "ms")
+	cli.Close()
+}

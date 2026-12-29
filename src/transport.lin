@@ -198,7 +198,13 @@ pub fun SendFileFallback(
 	.Ok(sent)
 }
 
-fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun WriteAllTcpStream(
+	var tcp: net.TcpStream,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
 	var off: I64 = 0
 	let total = data.Len()
 	for off < total {
@@ -208,12 +214,7 @@ fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 					return false
 				}
 				wb.RecordSyscall(n)
-				match counters {
-					.Some(c) => {
-						_ = (*c).bytesOut.FetchAdd(n)
-					}
-					.None => {}
-				}
+				RecordCounterBytesOut(counters, shard, n)
 				off += n
 			}
 			.Err(_) => return false
@@ -227,6 +228,7 @@ fun WriteAllTlsStream(
 	data: Slice[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	var off: I64 = 0
 	let total = data.Len()
@@ -237,12 +239,7 @@ fun WriteAllTlsStream(
 					return false
 				}
 				wb.RecordSyscall(n)
-				match counters {
-					.Some(c) => {
-						_ = (*c).bytesOut.FetchAdd(n)
-					}
-					.None => {}
-				}
+				RecordCounterBytesOut(counters, shard, n)
 				off += n
 			}
 			.Err(_) => return false
@@ -256,6 +253,7 @@ fun WriteAllCustom(
 	data: Slice[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	let total = data.Len()
 	if total <= 0 {
@@ -264,12 +262,7 @@ fun WriteAllCustom(
 	match writeAll(data) {
 		.Ok(_) => {
 			wb.RecordSyscall(total)
-			match counters {
-				.Some(c) => {
-					_ = (*c).bytesOut.FetchAdd(total)
-				}
-				.None => {}
-			}
+			RecordCounterBytesOut(counters, shard, total)
 			true
 		}
 		.Err(_) => false
@@ -281,6 +274,7 @@ fun WriteVectoredSegmentsTcp(
 	segs: List[WriteSegment],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	let nSegs = segs.Len()
 	if nSegs == 0 {
@@ -308,12 +302,7 @@ fun WriteVectoredSegmentsTcp(
 		match tcp.WriteAllVectored(stackBufs[0..count]) {
 			.Ok(_) => {
 				wb.RecordSyscall(total)
-				match counters {
-					.Some(c) => {
-						_ = (*c).bytesOut.FetchAdd(total)
-					}
-					.None => {}
-				}
+				RecordCounterBytesOut(counters, shard, total)
 				true
 			}
 			.Err(_) => false
@@ -336,12 +325,7 @@ fun WriteVectoredSegmentsTcp(
 		match tcp.WriteAllVectored(slices.AsSlice()) {
 			.Ok(_) => {
 				wb.RecordSyscall(total)
-				match counters {
-					.Some(c) => {
-						_ = (*c).bytesOut.FetchAdd(total)
-					}
-					.None => {}
-				}
+				RecordCounterBytesOut(counters, shard, total)
 				true
 			}
 			.Err(_) => false
@@ -354,12 +338,13 @@ fun WriteVectoredSegmentsTls(
 	segs: List[WriteSegment],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	var i: I64 = 0
 	for i < segs.Len() {
 		let sl = segs[i].AsSlice()
 		if sl.Len() > 0 {
-			if !WriteAllTlsStream(var stream, sl, wb, counters) {
+			if !WriteAllTlsStream(var stream, sl, wb, counters, shard) {
 				return false
 			}
 		}
@@ -373,6 +358,7 @@ fun WriteVectoredSegmentsCustom(
 	segs: List[WriteSegment],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match transport.writeVectored {
 		.Some(wv) => {
@@ -393,12 +379,7 @@ fun WriteVectoredSegmentsCustom(
 			match wv(slices.AsSlice()) {
 				.Ok(_) => {
 					wb.RecordSyscall(total)
-					match counters {
-						.Some(c) => {
-							_ = (*c).bytesOut.FetchAdd(total)
-						}
-						.None => {}
-					}
+					RecordCounterBytesOut(counters, shard, total)
 					return true
 				}
 				.Err(_) => return false
@@ -411,7 +392,7 @@ fun WriteVectoredSegmentsCustom(
 	for i < segs.Len() {
 		let sl = segs[i].AsSlice()
 		if sl.Len() > 0 {
-			if !WriteAllCustom(writeAll, sl, wb, counters) {
+			if !WriteAllCustom(writeAll, sl, wb, counters, shard) {
 				return false
 			}
 		}
@@ -425,30 +406,26 @@ fun FlushSinglePayloadTcp(
 	var tcp: net.TcpStream,
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match payload {
 		.Empty => true
 		.Owned(buf) => if buf.Len() == 0 {
 			true
 		} else {
-			WriteAllTcpStream(var tcp, buf.AsSlice(), wb, counters)
+			WriteAllTcpStream(var tcp, buf.AsSlice(), wb, counters, shard)
 		}
 		.Shared(sh) => if sh.Len() == 0 {
 			true
 		} else {
-			WriteAllTcpStream(var tcp, sh.AsSlice(), wb, counters)
+			WriteAllTcpStream(var tcp, sh.AsSlice(), wb, counters, shard)
 		}
-		.Vectored(segs) => WriteVectoredSegmentsTcp(var tcp, segs, wb, counters)
+		.Vectored(segs) => WriteVectoredSegmentsTcp(var tcp, segs, wb, counters, shard)
 		.SendFile(path, offset, count) => match tcp.SendFile(path, offset, count) {
 			.Ok(sent) => {
 				if sent > 0 {
 					wb.RecordSyscall(sent)
-					match counters {
-						.Some(c) => {
-							_ = (*c).bytesOut.FetchAdd(sent)
-						}
-						.None => {}
-					}
+					RecordCounterBytesOut(counters, shard, sent)
 				}
 				true
 			}
@@ -462,24 +439,25 @@ fun FlushSinglePayloadTls(
 	var stream: tls.Stream[net.TcpStream],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match payload {
 		.Empty => true
 		.Owned(buf) => if buf.Len() == 0 {
 			true
 		} else {
-			WriteAllTlsStream(var stream, buf.AsSlice(), wb, counters)
+			WriteAllTlsStream(var stream, buf.AsSlice(), wb, counters, shard)
 		}
 		.Shared(sh) => if sh.Len() == 0 {
 			true
 		} else {
-			WriteAllTlsStream(var stream, sh.AsSlice(), wb, counters)
+			WriteAllTlsStream(var stream, sh.AsSlice(), wb, counters, shard)
 		}
-		.Vectored(segs) => WriteVectoredSegmentsTls(var stream, segs, wb, counters)
+		.Vectored(segs) => WriteVectoredSegmentsTls(var stream, segs, wb, counters, shard)
 		.SendFile(path, offset, count) => {
 			let sBox = box stream
 			let res = SendFileFallback(path, offset, count) { chunk =>
-				if WriteAllTlsStream(var *sBox, chunk, wb, counters) {
+				if WriteAllTlsStream(var *sBox, chunk, wb, counters, shard) {
 					.Ok(.())
 				} else {
 					.Err(SocketError.New(.Tls, "tls sendfile fallback write failed"))
@@ -496,24 +474,25 @@ fun FlushSinglePayloadCustom(
 	transport: CustomTransport,
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match payload {
 		.Empty => true
 		.Owned(buf) => if buf.Len() == 0 {
 			true
 		} else {
-			WriteAllCustom(transport.writeAll, buf.AsSlice(), wb, counters)
+			WriteAllCustom(transport.writeAll, buf.AsSlice(), wb, counters, shard)
 		}
 		.Shared(sh) => if sh.Len() == 0 {
 			true
 		} else {
-			WriteAllCustom(transport.writeAll, sh.AsSlice(), wb, counters)
+			WriteAllCustom(transport.writeAll, sh.AsSlice(), wb, counters, shard)
 		}
-		.Vectored(segs) => WriteVectoredSegmentsCustom(transport, segs, wb, counters)
+		.Vectored(segs) => WriteVectoredSegmentsCustom(transport, segs, wb, counters, shard)
 		.SendFile(path, offset, count) => {
 			let writeAll = transport.writeAll
 			let res = SendFileFallback(path, offset, count) { chunk =>
-				if WriteAllCustom(writeAll, chunk, wb, counters) {
+				if WriteAllCustom(writeAll, chunk, wb, counters, shard) {
 					.Ok(.())
 				} else {
 					.Err(SocketError.New(.Io, "custom transport sendfile fallback write failed"))
@@ -530,11 +509,12 @@ fun FlushBatchTcp(
 	batchBuf: List[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = FlushSinglePayloadTcp(payload, var tcp, wb, counters)
+			let ok = FlushSinglePayloadTcp(payload, var tcp, wb, counters, shard)
 			NotifyAck(ack, ok)
 			ok
 		}
@@ -542,7 +522,7 @@ fun FlushBatchTcp(
 			let ok = if batchBuf.Len() == 0 {
 				true
 			} else {
-				WriteAllTcpStream(var tcp, batchBuf.AsSlice(), wb, counters)
+				WriteAllTcpStream(var tcp, batchBuf.AsSlice(), wb, counters, shard)
 			}
 			NotifyAcks(acks, ok)
 			ok
@@ -556,11 +536,12 @@ fun FlushBatchTls(
 	batchBuf: List[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = FlushSinglePayloadTls(payload, var stream, wb, counters)
+			let ok = FlushSinglePayloadTls(payload, var stream, wb, counters, shard)
 			NotifyAck(ack, ok)
 			ok
 		}
@@ -568,7 +549,7 @@ fun FlushBatchTls(
 			let ok = if batchBuf.Len() == 0 {
 				true
 			} else {
-				WriteAllTlsStream(var stream, batchBuf.AsSlice(), wb, counters)
+				WriteAllTlsStream(var stream, batchBuf.AsSlice(), wb, counters, shard)
 			}
 			NotifyAcks(acks, ok)
 			ok
@@ -582,11 +563,12 @@ fun FlushBatchCustom(
 	batchBuf: List[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	match batch {
 		.Closed => false
 		.Single(payload, ack) => {
-			let ok = FlushSinglePayloadCustom(payload, transport, wb, counters)
+			let ok = FlushSinglePayloadCustom(payload, transport, wb, counters, shard)
 			NotifyAck(ack, ok)
 			ok
 		}
@@ -594,7 +576,7 @@ fun FlushBatchCustom(
 			let ok = if batchBuf.Len() == 0 {
 				true
 			} else {
-				WriteAllCustom(transport.writeAll, batchBuf.AsSlice(), wb, counters)
+				WriteAllCustom(transport.writeAll, batchBuf.AsSlice(), wb, counters, shard)
 			}
 			NotifyAcks(acks, ok)
 			ok
@@ -602,7 +584,13 @@ fun FlushBatchCustom(
 	}
 }
 
-fun WriteAllTcpDirect(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun WriteAllTcpDirect(
+	var tcp: net.TcpStream,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
 	let total = data.Len()
 	if total <= 0 {
 		return true
@@ -611,29 +599,19 @@ fun WriteAllTcpDirect(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 		.Ok(n) => {
 			if n == total {
 				wb.RecordSyscall(n)
-				match counters {
-					.Some(c) => {
-						_ = (*c).bytesOut.FetchAdd(n)
-					}
-					.None => {}
-				}
+				RecordCounterBytesOut(counters, shard, n)
 				return true
 			}
 			if n <= 0 {
 				return false
 			}
 			wb.RecordSyscall(n)
-			match counters {
-				.Some(c) => {
-					_ = (*c).bytesOut.FetchAdd(n)
-				}
-				.None => {}
-			}
-			WriteAllTcpStream(var tcp, data[n..total], wb, counters)
+			RecordCounterBytesOut(counters, shard, n)
+			WriteAllTcpStream(var tcp, data[n..total], wb, counters, shard)
 		}
 		.Err(e) => {
 			if e.kind == .Interrupted {
-				WriteAllTcpStream(var tcp, data, wb, counters)
+				WriteAllTcpStream(var tcp, data, wb, counters, shard)
 			} else {
 				false
 			}
@@ -641,17 +619,23 @@ fun WriteAllTcpDirect(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 	}
 }
 
-fun WriteDirectSlice(tr: DirectTransport, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun WriteDirectSlice(
+	tr: DirectTransport,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
 	if data.Len() <= 0 {
 		return true
 	}
 	match tr {
 		.Plain(tcp) => {
 			var t = tcp
-			WriteAllTcpDirect(var t, data, wb, counters)
+			WriteAllTcpDirect(var t, data, wb, counters, shard)
 		}
-		.Tls(tsBox) => WriteAllTlsStream(var *tsBox, data, wb, counters)
-		.Custom(ct) => WriteAllCustom(ct.writeAll, data, wb, counters)
+		.Tls(tsBox) => WriteAllTlsStream(var *tsBox, data, wb, counters, shard)
+		.Custom(ct) => WriteAllCustom(ct.writeAll, data, wb, counters, shard)
 	}
 }
 
@@ -661,6 +645,7 @@ fun WriteDirectVectored(
 	totalBytes: I64,
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
 ) -> Bool {
 	if totalBytes <= 0 || bufs.Len() == 0 {
 		return true
@@ -671,12 +656,7 @@ fun WriteDirectVectored(
 			match t.WriteAllVectored(bufs) {
 				.Ok(_) => {
 					wb.RecordSyscall(totalBytes)
-					match counters {
-						.Some(c) => {
-							_ = (*c).bytesOut.FetchAdd(totalBytes)
-						}
-						.None => {}
-					}
+					RecordCounterBytesOut(counters, shard, totalBytes)
 					true
 				}
 				.Err(_) => false
@@ -687,7 +667,7 @@ fun WriteDirectVectored(
 			for i < bufs.Len() {
 				let sl = bufs[i]
 				if sl.Len() > 0 {
-					if !WriteAllTlsStream(var *tsBox, sl, wb, counters) {
+					if !WriteAllTlsStream(var *tsBox, sl, wb, counters, shard) {
 						return false
 					}
 				}
@@ -700,12 +680,7 @@ fun WriteDirectVectored(
 				.Some(wv) => match wv(bufs) {
 					.Ok(_) => {
 						wb.RecordSyscall(totalBytes)
-						match counters {
-							.Some(c) => {
-								_ = (*c).bytesOut.FetchAdd(totalBytes)
-							}
-							.None => {}
-						}
+						RecordCounterBytesOut(counters, shard, totalBytes)
 						return true
 					}
 					.Err(_) => return false
@@ -717,7 +692,7 @@ fun WriteDirectVectored(
 			for i < bufs.Len() {
 				let sl = bufs[i]
 				if sl.Len() > 0 {
-					if !WriteAllCustom(writeAll, sl, wb, counters) {
+					if !WriteAllCustom(writeAll, sl, wb, counters, shard) {
 						return false
 					}
 				}
@@ -738,15 +713,9 @@ fun CommitDirectWriteMetrics(st: ^SessionState, d: ^DirectOutState, extraMsgs: I
 	let msgs = (*d).pendingMsgs + extraMsgs
 	(*d).pendingMsgs = 0
 	if msgs > 0 {
-		match (*st).counters {
-			.Some(c) => {
-				_ = (*c).messagesOut.FetchAdd(msgs)
-			}
-			.None => {}
-		}
+		RecordCounterMessagesOut((*st).counters, (*st).counterShard, msgs)
 	}
-	(*st).lastWriteMs.Store(NowMs())
-	(*st).writeIdleFired.Store(false)
+	TouchWriteTimestamp(st)
 }
 
 fun FlushDirectOut(st: ^SessionState, d: ^DirectOutState) -> Unit ! SocketError {
@@ -757,7 +726,7 @@ fun FlushDirectOut(st: ^SessionState, d: ^DirectOutState) -> Unit ! SocketError 
 		}
 		return .Ok(.())
 	}
-	let ok = WriteDirectSlice((*d).transport, (*d).outBuf.AsSlice(), (*st).wb, (*st).counters)
+	let ok = WriteDirectSlice((*d).transport, (*d).outBuf.AsSlice(), (*st).wb, (*st).counters, (*st).counterShard)
 	(*d).outBuf.Clear()
 	MaybeShrinkDirectOutBuf(d)
 	if !ok {
@@ -780,7 +749,7 @@ fun FlushDirectOutVectored(st: ^SessionState, d: ^DirectOutState, tail: Slice[U8
 		return FlushDirectOut(st, d)
 	}
 	if headLen == 0 {
-		let ok = WriteDirectSlice((*d).transport, tail, (*st).wb, (*st).counters)
+		let ok = WriteDirectSlice((*d).transport, tail, (*st).wb, (*st).counters, (*st).counterShard)
 		if !ok {
 			(*d).pendingMsgs = 0
 			(*st).closed.Store(true)
@@ -791,7 +760,14 @@ fun FlushDirectOutVectored(st: ^SessionState, d: ^DirectOutState, tail: Slice[U8
 		return .Ok(.())
 	}
 	let pair: Array[Slice[U8], 2] = [(*d).outBuf.AsSlice(), tail]
-	let ok = WriteDirectVectored((*d).transport, pair.AsSlice(), headLen + tailLen, (*st).wb, (*st).counters)
+	let ok = WriteDirectVectored(
+		(*d).transport,
+		pair.AsSlice(),
+		headLen + tailLen,
+		(*st).wb,
+		(*st).counters,
+		(*st).counterShard,
+	)
 	(*d).outBuf.Clear()
 	MaybeShrinkDirectOutBuf(d)
 	if !ok {
@@ -820,7 +796,7 @@ fun FlushDirectOutVectoredSlices(st: ^SessionState, d: ^DirectOutState, tails: S
 		return FlushDirectOut(st, d)
 	}
 	if headLen == 0 {
-		let ok = WriteDirectVectored((*d).transport, tails, tailTotal, (*st).wb, (*st).counters)
+		let ok = WriteDirectVectored((*d).transport, tails, tailTotal, (*st).wb, (*st).counters, (*st).counterShard)
 		if !ok {
 			(*d).pendingMsgs = 0
 			(*st).closed.Store(true)
@@ -836,7 +812,14 @@ fun FlushDirectOutVectoredSlices(st: ^SessionState, d: ^DirectOutState, tails: S
 	}
 	if nTails == 2 {
 		let bufs: Array[Slice[U8], 3] = [(*d).outBuf.AsSlice(), tails[0], tails[1]]
-		let ok = WriteDirectVectored((*d).transport, bufs.AsSlice(), total, (*st).wb, (*st).counters)
+		let ok = WriteDirectVectored(
+			(*d).transport,
+			bufs.AsSlice(),
+			total,
+			(*st).wb,
+			(*st).counters,
+			(*st).counterShard,
+		)
 		(*d).outBuf.Clear()
 		MaybeShrinkDirectOutBuf(d)
 		if !ok {
@@ -850,7 +833,14 @@ fun FlushDirectOutVectoredSlices(st: ^SessionState, d: ^DirectOutState, tails: S
 	}
 	if nTails == 3 {
 		let bufs: Array[Slice[U8], 4] = [(*d).outBuf.AsSlice(), tails[0], tails[1], tails[2]]
-		let ok = WriteDirectVectored((*d).transport, bufs.AsSlice(), total, (*st).wb, (*st).counters)
+		let ok = WriteDirectVectored(
+			(*d).transport,
+			bufs.AsSlice(),
+			total,
+			(*st).wb,
+			(*st).counters,
+			(*st).counterShard,
+		)
 		(*d).outBuf.Clear()
 		MaybeShrinkDirectOutBuf(d)
 		if !ok {
@@ -866,7 +856,14 @@ fun FlushDirectOutVectoredSlices(st: ^SessionState, d: ^DirectOutState, tails: S
 		let bufs: Array[Slice[U8], 5] = [
 			(*d).outBuf.AsSlice(), tails[0], tails[1], tails[2], tails[3],
 		]
-		let ok = WriteDirectVectored((*d).transport, bufs.AsSlice(), total, (*st).wb, (*st).counters)
+		let ok = WriteDirectVectored(
+			(*d).transport,
+			bufs.AsSlice(),
+			total,
+			(*st).wb,
+			(*st).counters,
+			(*st).counterShard,
+		)
 		(*d).outBuf.Clear()
 		MaybeShrinkDirectOutBuf(d)
 		if !ok {
@@ -880,7 +877,7 @@ fun FlushDirectOutVectoredSlices(st: ^SessionState, d: ^DirectOutState, tails: S
 	}
 	// > 4 tail slices: flush buffered head first, then submit tails directly via zero-copy vectored I/O.
 	try FlushDirectOut(st, d)
-	let ok = WriteDirectVectored((*d).transport, tails, tailTotal, (*st).wb, (*st).counters)
+	let ok = WriteDirectVectored((*d).transport, tails, tailTotal, (*st).wb, (*st).counters, (*st).counterShard)
 	if !ok {
 		(*d).pendingMsgs = 0
 		(*st).closed.Store(true)
@@ -894,25 +891,21 @@ fun FlushDirectOutVectoredSlices(st: ^SessionState, d: ^DirectOutState, tails: S
 fun SendFileDirect(st: ^SessionState, d: ^DirectOutState, path: String, offset: I64, count: I64) -> Unit ! SocketError {
 	let wb = (*st).wb
 	let counters = (*st).counters
+	let shard = (*st).counterShard
 	match (*d).transport {
 		.Plain(tcp) => {
 			var t = tcp
 			let sent = try SendFileTcp(var t, path, offset, count)
 			if sent > 0 {
 				wb.RecordSyscall(sent)
-				match counters {
-					.Some(c) => {
-						_ = (*c).bytesOut.FetchAdd(sent)
-					}
-					.None => {}
-				}
+				RecordCounterBytesOut(counters, shard, sent)
 			}
 			CommitDirectWriteMetrics(st, d, 1)
 			.Ok(.())
 		}
 		.Tls(tsBox) => {
 			let sent = try SendFileFallback(path, offset, count) { chunk =>
-				if WriteAllTlsStream(var *tsBox, chunk, wb, counters) {
+				if WriteAllTlsStream(var *tsBox, chunk, wb, counters, shard) {
 					.Ok(.())
 				} else {
 					.Err(SocketError.New(.Tls, "direct tls sendfile write failed"))
@@ -925,7 +918,7 @@ fun SendFileDirect(st: ^SessionState, d: ^DirectOutState, path: String, offset: 
 		.Custom(ct) => {
 			let writeAll = ct.writeAll
 			let sent = try SendFileFallback(path, offset, count) { chunk =>
-				if WriteAllCustom(writeAll, chunk, wb, counters) {
+				if WriteAllCustom(writeAll, chunk, wb, counters, shard) {
 					.Ok(.())
 				} else {
 					.Err(SocketError.New(.Io, "direct custom sendfile write failed"))
@@ -946,6 +939,7 @@ fun DrainAsyncWritesOnDirect(
 ) -> Bool {
 	let wb = (*st).wb
 	let counters = (*st).counters
+	let shard = (*st).counterShard
 	// Clear flag BEFORE draining so any concurrent producer arriving after empty TryRecv re-sets it.
 	(*st).hasAsyncWrites.Store(false)
 	for true {
@@ -956,10 +950,10 @@ fun DrainAsyncWritesOnDirect(
 				let ok = match (*d).transport {
 					.Plain(tcp) => {
 						var t = tcp
-						FlushBatchTcp(batch, var t, batchBuf, wb, counters)
+						FlushBatchTcp(batch, var t, batchBuf, wb, counters, shard)
 					}
-					.Tls(tsBox) => FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters)
-					.Custom(ct) => FlushBatchCustom(batch, ct, batchBuf, wb, counters)
+					.Tls(tsBox) => FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters, shard)
+					.Custom(ct) => FlushBatchCustom(batch, ct, batchBuf, wb, counters, shard)
 				}
 				if !ok {
 					(*st).closed.Store(true)
@@ -1018,6 +1012,7 @@ fun NewDirectOutState(tr: DirectTransport, opts: ServerOptions) -> ^DirectOutSta
 fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[U8]) -> HijackedConn ! SocketError {
 	let wb = (*st).wb
 	let counters = (*st).counters
+	let shard = (*st).counterShard
 	if (*st).directWrite && (*st).directReady.Load() && !wb.IsImmediateClosed() {
 		if let .Some(d) = (*st).directOut {
 			match FlushDirectOut(st, d) {
@@ -1071,7 +1066,7 @@ fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[
 					match batch {
 						.Closed => break
 						_ => {
-							if !FlushBatchTcp(batch, var t, batchBuf, wb, counters) {
+							if !FlushBatchTcp(batch, var t, batchBuf, wb, counters, shard) {
 								drainOk = false
 								break
 							}
@@ -1096,7 +1091,7 @@ fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[
 					match batch {
 						.Closed => break
 						_ => {
-							if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+							if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters, shard) {
 								drainOk = false
 								break
 							}
@@ -1121,7 +1116,7 @@ fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[
 					match batch {
 						.Closed => break
 						_ => {
-							if !FlushBatchCustom(batch, ct, batchBuf, wb, counters) {
+							if !FlushBatchCustom(batch, ct, batchBuf, wb, counters, shard) {
 								drainOk = false
 								break
 							}
@@ -1158,6 +1153,7 @@ pub fun RunPlainSession[T](
 	let st = session.state
 	let wb = (*st).wb
 	let counters = (*st).counters
+	let shard = (*st).counterShard
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
 	var rtcp = tcp
 	rtcp.SetReadTimeout(time.Duration.FromMillis(pollMs))
@@ -1180,7 +1176,7 @@ pub fun RunPlainSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchTcp(batch, var wtcp, batchBuf, wb, counters) {
+					if !FlushBatchTcp(batch, var wtcp, batchBuf, wb, counters, shard) {
 						writeOk = false
 						(*st).closed.Store(true)
 						wb.CloseImmediate()
@@ -1305,17 +1301,20 @@ pub fun RunPlainSession[T](
 			.Some(ok) => ok
 			.None => false
 		}
-		(*st).hijackMu.With { slot =>
+		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
+			let ch = (*slot).handoffCh
+			(*slot).handoffCh = .None
+			ch
 		}
 		if writeOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			rtcp.SetReadTimeout(time.Duration.Zero())
-			_ = (*st).handoffCh.TrySend(.Ok(.Plain(rtcp, tail)))
+			DeliverHijackResult(handoffCh, .Ok(.Plain(rtcp, tail)))
 		} else {
 			rtcp.Close()
-			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Io, "write drain failed during hijack")))
+			DeliverHijackResult(handoffCh, .Err(SocketError.New(.Io, "write drain failed during hijack")))
 		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
@@ -1356,6 +1355,7 @@ pub fun RunTlsSession[T](
 
 	let wb = (*st).wb
 	let counters = (*st).counters
+	let shard = (*st).counterShard
 	var batchBuf = List[U8].New()
 	var carry: ?WriteItem = .None
 	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
@@ -1381,7 +1381,7 @@ pub fun RunTlsSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+					if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters, shard) {
 						(*st).closed.Store(true)
 						wb.CloseImmediate()
 						break
@@ -1470,7 +1470,7 @@ pub fun RunTlsSession[T](
 				match batch {
 					.Closed => break
 					_ => {
-						if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+						if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters, shard) {
 							drainOk = false
 							break
 						}
@@ -1479,17 +1479,20 @@ pub fun RunTlsSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With { slot =>
+		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
+			let ch = (*slot).handoffCh
+			(*slot).handoffCh = .None
+			ch
 		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			(*tsBox).SetReadTimeout(time.Duration.Zero())
-			_ = (*st).handoffCh.TrySend(.Ok(.Tls(*tsBox, tail)))
+			DeliverHijackResult(handoffCh, .Ok(.Tls(*tsBox, tail)))
 		} else {
 			(*tsBox).Close()
-			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Tls, "write drain failed during hijack")))
+			DeliverHijackResult(handoffCh, .Err(SocketError.New(.Tls, "write drain failed during hijack")))
 		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
@@ -1501,7 +1504,7 @@ pub fun RunTlsSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters) {
+					if !FlushBatchTls(batch, var *tsBox, batchBuf, wb, counters, shard) {
 						break
 					}
 				}
@@ -1545,6 +1548,7 @@ pub fun RunCustomSession[T](
 
 	let wb = (*st).wb
 	let counters = (*st).counters
+	let shard = (*st).counterShard
 	var batchBuf = List[U8].New()
 	var carry: ?WriteItem = .None
 	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
@@ -1570,7 +1574,7 @@ pub fun RunCustomSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchCustom(batch, transport, batchBuf, wb, counters) {
+					if !FlushBatchCustom(batch, transport, batchBuf, wb, counters, shard) {
 						(*st).closed.Store(true)
 						wb.CloseImmediate()
 						break
@@ -1659,7 +1663,7 @@ pub fun RunCustomSession[T](
 				match batch {
 					.Closed => break
 					_ => {
-						if !FlushBatchCustom(batch, transport, batchBuf, wb, counters) {
+						if !FlushBatchCustom(batch, transport, batchBuf, wb, counters, shard) {
 							drainOk = false
 							break
 						}
@@ -1668,17 +1672,20 @@ pub fun RunCustomSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With { slot =>
+		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
+			let ch = (*slot).handoffCh
+			(*slot).handoffCh = .None
+			ch
 		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			setTimeout(0)
-			_ = (*st).handoffCh.TrySend(.Ok(.Custom(transport, tail)))
+			DeliverHijackResult(handoffCh, .Ok(.Custom(transport, tail)))
 		} else {
 			closeFn()
-			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Io, "write drain failed during hijack")))
+			DeliverHijackResult(handoffCh, .Err(SocketError.New(.Io, "write drain failed during hijack")))
 		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
@@ -1690,7 +1697,7 @@ pub fun RunCustomSession[T](
 			match batch {
 				.Closed => break
 				_ => {
-					if !FlushBatchCustom(batch, transport, batchBuf, wb, counters) {
+					if !FlushBatchCustom(batch, transport, batchBuf, wb, counters, shard) {
 						break
 					}
 				}
@@ -1715,8 +1722,12 @@ fun RunDirectPlainSession[T](
 	let st = session.state
 	let wb = (*st).wb
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 50 } else { 20 }
+	let allowAdaptive = (opts.readIdleMs == 0 || opts.readIdleMs >= 500) &&
+		(opts.writeIdleMs == 0 || opts.writeIdleMs >= 500)
+	var curPollMs = pollMs
+	var idleTimeouts: I64 = 0
 	var rtcp = tcp
-	rtcp.SetReadTimeout(time.Duration.FromMillis(pollMs))
+	rtcp.SetReadTimeout(time.Duration.FromMillis(curPollMs))
 
 	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
 		opts.readBufferBytes
@@ -1796,6 +1807,13 @@ fun RunDirectPlainSession[T](
 					}
 					break
 				}
+				if idleTimeouts > 0 {
+					idleTimeouts = 0
+					if curPollMs != pollMs {
+						curPollMs = pollMs
+						rtcp.SetReadTimeout(time.Duration.FromMillis(curPollMs))
+					}
+				}
 				if n >= readChunk && readChunk < opts.readBufferBytes {
 					let nextChunk = readChunk * 2
 					readChunk = if nextChunk < opts.readBufferBytes {
@@ -1823,6 +1841,17 @@ fun RunDirectPlainSession[T](
 			}
 			.Err(err) => {
 				if err.kind == .Timeout {
+					if allowAdaptive && !(*st).hasAsyncWrites.Load() && !(*st).paused.Load() &&
+							!(*st).closing.Load() && !(*st).closed.Load() && !(*st).hijacked.Load() {
+						idleTimeouts += 1
+						if idleTimeouts == 2 && curPollMs < 100 {
+							curPollMs = 100
+							rtcp.SetReadTimeout(time.Duration.FromMillis(curPollMs))
+						} else if idleTimeouts == 5 && curPollMs < 200 {
+							curPollMs = 200
+							rtcp.SetReadTimeout(time.Duration.FromMillis(curPollMs))
+						}
+					}
 					continue
 				}
 				if !(*st).closing.Load() && !(*st).closed.Load() && !(*st).hijacked.Load() {
@@ -1865,17 +1894,20 @@ fun RunDirectPlainSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With { slot =>
+		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
+			let ch = (*slot).handoffCh
+			(*slot).handoffCh = .None
+			ch
 		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			rtcp.SetReadTimeout(time.Duration.Zero())
-			_ = (*st).handoffCh.TrySend(.Ok(.Plain(rtcp, tail)))
+			DeliverHijackResult(handoffCh, .Ok(.Plain(rtcp, tail)))
 		} else {
 			rtcp.Close()
-			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Io, "write drain failed during hijack")))
+			DeliverHijackResult(handoffCh, .Err(SocketError.New(.Io, "write drain failed during hijack")))
 		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
@@ -2052,17 +2084,20 @@ fun RunDirectTlsSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With { slot =>
+		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
+			let ch = (*slot).handoffCh
+			(*slot).handoffCh = .None
+			ch
 		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			(*tsBox).SetReadTimeout(time.Duration.Zero())
-			_ = (*st).handoffCh.TrySend(.Ok(.Tls(*tsBox, tail)))
+			DeliverHijackResult(handoffCh, .Ok(.Tls(*tsBox, tail)))
 		} else {
 			(*tsBox).Close()
-			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Tls, "write drain failed during hijack")))
+			DeliverHijackResult(handoffCh, .Err(SocketError.New(.Tls, "write drain failed during hijack")))
 		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
@@ -2241,17 +2276,20 @@ fun RunDirectCustomSession[T](
 			}
 		}
 		wb.CloseQueue()
-		(*st).hijackMu.With { slot =>
+		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true
 			(*slot).terminated = true
+			let ch = (*slot).handoffCh
+			(*slot).handoffCh = .None
+			ch
 		}
 		if drainOk {
 			let tail = TakeUnreadBytes(var *readBuf)
 			setTimeout(0)
-			_ = (*st).handoffCh.TrySend(.Ok(.Custom(transport, tail)))
+			DeliverHijackResult(handoffCh, .Ok(.Custom(transport, tail)))
 		} else {
 			closeFn()
-			_ = (*st).handoffCh.TrySend(.Err(SocketError.New(.Io, "write drain failed during hijack")))
+			DeliverHijackResult(handoffCh, .Err(SocketError.New(.Io, "write drain failed during hijack")))
 		}
 		DispatchStateEvent(session, .SessionHijacked, plugins, processor)
 		return
