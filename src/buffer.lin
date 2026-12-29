@@ -310,6 +310,7 @@ def ReadBuffer {
 				let base = unsafe slice.AsPtr()
 				var hit: I64 = -1
 				for absEnd - pos >= 16 {
+					// SAFETY: `slice` is pinned by `fixed` and `absEnd - pos >= 16` ensures `[pos, pos + 16)` is within `slice`.
 					let mask = (unsafe simd.U8x16.Load(base + pos)).EqMask(needle)
 					if mask != 0u32 {
 						hit = pos + bits.TrailingZeros32(mask)
