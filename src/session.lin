@@ -20,13 +20,13 @@ pub enum StateEvent {
 /// Underlying connection and unread buffered tail bytes handed off by `Session.Hijack`.
 pub enum HijackedConn {
 	Plain(net.TcpStream, List[U8])
-	Tls(tls.Stream, List[U8])
+	Tls(tls.Stream[net.TcpStream], List[U8])
 	Custom(CustomTransport, List[U8])
 }
 
 enum HijackTransport {
 	Plain(net.TcpStream, Channel[Bool])
-	Tls(^tls.Stream)
+	Tls(^tls.Stream[net.TcpStream])
 	Custom(CustomTransport)
 }
 

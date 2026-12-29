@@ -185,7 +185,7 @@ def ReadBuffer {
 	}
 
 	/// Prepares free tail space (compacting if needed) and reads directly from a TLS stream.
-	pub fun ReadFromTls(var self, var stream: tls.Stream, maxChunk: I64) -> I64 ! SocketError {
+	pub fun ReadFromTls(var self, var stream: tls.Stream[net.TcpStream], maxChunk: I64) -> I64 ! SocketError {
 		let take = try self.PrepareReadSpace(maxChunk)
 		match stream.Read(self.buf, take) {
 			.Ok(n) => .Ok(n)

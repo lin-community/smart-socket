@@ -42,7 +42,12 @@ fun WriteAllTcpStream(var tcp: net.TcpStream, data: Slice[U8], wb: WriteBuffer, 
 	true
 }
 
-fun WriteAllTlsStream(var stream: tls.Stream, data: Slice[U8], wb: WriteBuffer, counters: ?^MonitorCounters) -> Bool {
+fun WriteAllTlsStream(
+	var stream: tls.Stream[net.TcpStream],
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+) -> Bool {
 	var off: I64 = 0
 	let total = data.Len()
 	for off < total {
@@ -123,7 +128,7 @@ fun FlushBatchTcp(
 
 fun FlushBatchTls(
 	batch: WriteBatch,
-	var stream: tls.Stream,
+	var stream: tls.Stream[net.TcpStream],
 	batchBuf: List[U8],
 	wb: WriteBuffer,
 	counters: ?^MonitorCounters,
@@ -440,7 +445,7 @@ pub fun RunPlainSession[T](
 /// Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean).
 pub fun RunTlsSession[T](
 	session: Session,
-	stream: tls.Stream,
+	stream: tls.Stream[net.TcpStream],
 	opts: ServerOptions,
 	protocol: Protocol[T],
 	plugins: List[Plugin[T]],

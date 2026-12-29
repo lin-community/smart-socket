@@ -25,7 +25,7 @@ fun ReadExactTcp(var stream: net.TcpStream, want: I64) -> List[U8] ! SocketError
 	.Ok(out)
 }
 
-fun ReadExactTls(var stream: tls.Stream, want: I64) -> List[U8] ! SocketError {
+fun ReadExactTls(var stream: tls.Stream[net.TcpStream], want: I64) -> List[U8] ! SocketError {
 	let out = List[U8].WithCapacity(want)
 	for out.Len() < want {
 		match stream.Read(out, want - out.Len()) {
@@ -68,7 +68,7 @@ fun WriteAllRawTcp(var stream: net.TcpStream, data: Slice[U8]) -> Unit ! SocketE
 	.Ok(.())
 }
 
-fun WriteAllRawTls(var stream: tls.Stream, data: Slice[U8]) -> Unit ! SocketError {
+fun WriteAllRawTls(var stream: tls.Stream[net.TcpStream], data: Slice[U8]) -> Unit ! SocketError {
 	var off: I64 = 0
 	for off < data.Len() {
 		match stream.Write(data[off..data.Len()]) {
