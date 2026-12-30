@@ -1,0 +1,109 @@
+//! High-concurrency short-lived `TcpStream.Connect` + immediate `Close` regression suite
+//! verifying Lin `0.22.0-rc.2` Linux `epoll` `TCP_CLOSE` concurrent connect stability (`3cf770ce`):
+//! zero deadlock, zero premature-Ok on refused ports, and clean server session teardown.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestConcurrentConnectImmediateClose64Rounds(t: ^testing.Test) {
+	let accepted = box atomic.I64.New(0)
+	let closed = box atomic.I64.New(0)
+	let proc = MessageProcessor[String]{
+		process: (s: Session, msg: String) => {
+			_ = s.Write(msg.Bytes())
+		}
+		onStateEvent: (_s: Session, ev: StateEvent) => match ev {
+			.NewSession => _ = (*accepted).FetchAdd(1)
+			.SessionClosed => _ = (*closed).FetchAdd(1)
+			_ => {}
+		}
+	}
+	var srv = QuickServer[String].New(LineProtocol(1024), proc).WithDirectWrite(true)
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())
+
+	// 64 rapid concurrent rounds of Connect + immediate Close (8 concurrent workers x 8 rounds)
+	// verifying zero epoll/kqueue deadlock and complete server-side session teardown.
+	let okCount = box atomic.I64.New(0)
+	let errCount = box atomic.I64.New(0)
+	let rounds: I64 = 8
+	let workers: I64 = 8
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < workers {
+		wg.Add(1)
+		_ = spawn {
+			var r: I64 = 0
+			for r < rounds {
+				match net.TcpStream.Connect(addr) {
+					.Ok(cli) => {
+						var c = cli
+						_ = (*okCount).FetchAdd(1)
+						c.Close()
+					}
+					.Err(_) => _ = (*errCount).FetchAdd(1)
+				}
+				r += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+
+	t.Equal((*okCount).Load(), rounds * workers, "all 64 rapid concurrent connects must succeed")
+	t.Equal((*errCount).Load(), 0, "no rapid concurrent connect should fail")
+
+	// Wait briefly for server to observe all peer closes cleanly without hanging.
+	var waited: I64 = 0
+	for (*closed).Load() < rounds * workers && waited < 60 {
+		time.Sleep(time.Duration.FromMillis(10))
+		waited += 1
+	}
+	srv.Shutdown()
+	t.Equal(srv.ActiveSessions(), 0, "all short-lived sessions must be cleaned up")
+	t.Equal((*accepted).Load(), (*closed).Load(), "every accepted session must fire SessionClosed")
+
+	// Exercise 64 rapid concurrent connects against a freshly-closed loopback port
+	// to verify rc.2 epoll TCP_CLOSE handling never returns premature Ok or deadlocks.
+	let probeAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var probeListener = t.AssertOk(net.TcpListener.Listen(probeAddr))
+	let deadPort = t.AssertOk(probeListener.LocalAddr()).port
+	probeListener.Close()
+	let deadAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), deadPort)
+
+	let prematureOk = box atomic.I64.New(0)
+	let refusedErr = box atomic.I64.New(0)
+	let wg2 = sync.WaitGroup.New()
+	var w2: I64 = 0
+	for w2 < workers {
+		wg2.Add(1)
+		_ = spawn {
+			var r: I64 = 0
+			for r < rounds {
+				match net.TcpStream.Connect(deadAddr) {
+					.Ok(cli) => {
+						var c = cli
+						_ = (*prematureOk).FetchAdd(1)
+						c.Close()
+					}
+					.Err(_) => _ = (*refusedErr).FetchAdd(1)
+				}
+				r += 1
+			}
+			wg2.Done()
+		}
+		w2 += 1
+	}
+	wg2.Wait()
+
+	t.Equal((*prematureOk).Load(), 0, "connect to closed port must never return premature Ok")
+	t.Equal((*refusedErr).Load(), rounds * workers, "all 64 closed-port connects must return Err promptly")
+}

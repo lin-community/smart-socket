@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -21,6 +21,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
+      - name: Configure LF line endings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -36,15 +41,16 @@ jobs:
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
-          $env:LIN_VERSION = $env:LIN_VERSION
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "LIN_HOME=$HOME\.lin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"
 
       - name: Verify Lin version
         run: lin --version
 
-      - name: Pure-Lin boundary check
+      - name: Pure-Lin boundary, SAFETY, <=600L & 0-TODO hygiene gates
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -52,30 +58,45 @@ jobs:
             echo "::error::pure package contains FFI/external dependencies"
             exit 1
           fi
+          if grep -RInE '\b(TODO|FIXME)\b' src examples --include='*.lin'; then
+            echo "::error::TODO/FIXME marker found in source"
+            exit 1
+          fi
           python3 - <<'PY'
           import pathlib, re, sys
+          MAX_LINES = 600
           miss = []
-          for p in sorted(pathlib.Path("src").rglob("*.lin")):
-              if p.name.endswith("_test.lin"):
+          too_long = []
+          max_seen = 0
+          for p in sorted(pathlib.Path(".").rglob("*.lin")):
+              parts = p.relative_to(".").parts
+              if ".lin" in parts or ".git" in parts:
                   continue
               lines = p.read_text(encoding="utf-8").splitlines()
+              if len(lines) > max_seen:
+                  max_seen = len(lines)
+              if len(lines) > MAX_LINES:
+                  too_long.append(f"{p.as_posix()}: {len(lines)} > {MAX_LINES}")
               for i, line in enumerate(lines):
                   code = line.split("//", 1)[0]
                   if re.search(r'\bunsafe\b', code):
                       ctx = "\n".join(lines[max(0, i-3):i+1])
                       if "SAFETY:" not in ctx:
-                          miss.append(f"{p}:{i+1}: {line.strip()}")
+                          miss.append(f"{p.as_posix()}:{i+1}: {line.strip()}")
+          if too_long:
+              print("::error::.lin file exceeds hard 600-line gate:\n" + "\n".join(too_long), file=sys.stderr)
+              sys.exit(1)
           if miss:
               print("::error::unannotated unsafe usage:\n" + "\n".join(miss), file=sys.stderr)
               sys.exit(1)
-          print("Pure-Lin boundary & // SAFETY: check passed.")
+          print(f"Hygiene gates passed (max file = {max_seen}L, 0 TODO, all unsafe annotated).")
           PY
 
       - name: Format check
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -83,3 +104,45 @@ jobs:
       - name: Run race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: Linux --no-libc static ELF smoke check (writev/sendfile/splice)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          lin check --target x86_64-linux --deny-warnings .
+          lin build --target x86_64-linux --no-libc -o /tmp/ss_echo examples/echo_server.lin
+          file /tmp/ss_echo | grep -q "statically linked"
+          cat > examples/_ci_nolibc_probe.lin <<'EOF'
+          import smart_socket
+          import std.net
+
+          pub fun Main() {
+          	let run = false
+          	if run {
+          		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 9u16)
+          		match net.TcpStream.Connect(addr) {
+          			.Ok(a) => {
+          				var s1 = a
+          				let bufs = List[Slice[U8]].New()
+          				bufs.Push(b"hi")
+          				_ = smart_socket.WriteAllVectoredTcp(var s1, bufs.AsSlice())
+          				_ = smart_socket.SendFileTcp(var s1, "/dev/null", 0, 0)
+          				match net.TcpStream.Connect(addr) {
+          					.Ok(b) => {
+          						var s2 = b
+          						_ = smart_socket.SpliceTcp(var s1, var s2, 64)
+          						s2.Close()
+          					}
+          					.Err(_) => {}
+          				}
+          				s1.Close()
+          			}
+          			.Err(_) => {}
+          		}
+          	}
+          }
+          EOF
+          trap 'rm -f examples/_ci_nolibc_probe.lin /tmp/ss_echo /tmp/ss_probe' EXIT
+          lin build --target x86_64-linux --no-libc -o /tmp/ss_probe examples/_ci_nolibc_probe.lin
+          file /tmp/ss_probe | grep -q "statically linked"

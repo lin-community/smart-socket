@@ -1,0 +1,383 @@
+//! Buffered and direct-write flush helpers for Plain TCP, TLS 1.3, and `CustomTransport`.
+
+import std.net
+import std.tls
+
+fun FlushSinglePayloadTcp(
+	payload: WritePayload,
+	var tcp: net.TcpStream,
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	match payload {
+		.Empty => true
+		.Owned(buf) => if buf.Len() == 0 {
+			true
+		} else {
+			WriteAllTcpStream(var tcp, buf.AsSlice(), wb, counters, shard)
+		}
+		.Shared(sh) => if sh.Len() == 0 {
+			true
+		} else {
+			WriteAllTcpStream(var tcp, sh.AsSlice(), wb, counters, shard)
+		}
+		.Vectored(segs) => WriteVectoredSegmentsTcp(var tcp, segs, wb, counters, shard)
+		.SendFile(path, offset, count) => match tcp.SendFile(path, offset, count) {
+			.Ok(sent) => {
+				if sent > 0 {
+					wb.RecordSyscall(sent)
+					RecordCounterBytesOut(counters, shard, sent)
+				}
+				true
+			}
+			.Err(_) => false
+		}
+	}
+}
+
+fun FlushSinglePayloadTls(
+	payload: WritePayload,
+	var stream: tls.Stream[net.TcpStream],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	match payload {
+		.Empty => true
+		.Owned(buf) => if buf.Len() == 0 {
+			true
+		} else {
+			WriteAllTlsStream(var stream, buf.AsSlice(), wb, counters, shard)
+		}
+		.Shared(sh) => if sh.Len() == 0 {
+			true
+		} else {
+			WriteAllTlsStream(var stream, sh.AsSlice(), wb, counters, shard)
+		}
+		.Vectored(segs) => WriteVectoredSegmentsTls(var stream, segs, wb, counters, shard)
+		.SendFile(path, offset, count) => {
+			let sBox = box stream
+			let res = SendFileFallback(path, offset, count) { chunk =>
+				if WriteAllTlsStream(var *sBox, chunk, wb, counters, shard) {
+					.Ok(.())
+				} else {
+					.Err(SocketError.New(.Tls, "tls sendfile fallback write failed"))
+				}
+			}
+			stream = *sBox
+			res.IsOk()
+		}
+	}
+}
+
+fun FlushSinglePayloadCustom(
+	payload: WritePayload,
+	transport: CustomTransport,
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	match payload {
+		.Empty => true
+		.Owned(buf) => if buf.Len() == 0 {
+			true
+		} else {
+			WriteAllCustom(transport.writeAll, buf.AsSlice(), wb, counters, shard)
+		}
+		.Shared(sh) => if sh.Len() == 0 {
+			true
+		} else {
+			WriteAllCustom(transport.writeAll, sh.AsSlice(), wb, counters, shard)
+		}
+		.Vectored(segs) => WriteVectoredSegmentsCustom(transport, segs, wb, counters, shard)
+		.SendFile(path, offset, count) => {
+			let writeAll = transport.writeAll
+			let res = SendFileFallback(path, offset, count) { chunk =>
+				if WriteAllCustom(writeAll, chunk, wb, counters, shard) {
+					.Ok(.())
+				} else {
+					.Err(SocketError.New(.Io, "custom transport sendfile fallback write failed"))
+				}
+			}
+			res.IsOk()
+		}
+	}
+}
+
+fun FlushBatchTcp(
+	batch: WriteBatch,
+	var tcp: net.TcpStream,
+	batchBuf: List[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	match batch {
+		.Closed => false
+		.Single(payload, ack) => {
+			let ok = FlushSinglePayloadTcp(payload, var tcp, wb, counters, shard)
+			NotifyAck(ack, ok)
+			ok
+		}
+		.Coalesced(_, acks) => {
+			let ok = if batchBuf.Len() == 0 {
+				true
+			} else {
+				WriteAllTcpStream(var tcp, batchBuf.AsSlice(), wb, counters, shard)
+			}
+			NotifyAcks(acks, ok)
+			ok
+		}
+	}
+}
+
+fun FlushBatchTls(
+	batch: WriteBatch,
+	var stream: tls.Stream[net.TcpStream],
+	batchBuf: List[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	match batch {
+		.Closed => false
+		.Single(payload, ack) => {
+			let ok = FlushSinglePayloadTls(payload, var stream, wb, counters, shard)
+			NotifyAck(ack, ok)
+			ok
+		}
+		.Coalesced(_, acks) => {
+			let ok = if batchBuf.Len() == 0 {
+				true
+			} else {
+				WriteAllTlsStream(var stream, batchBuf.AsSlice(), wb, counters, shard)
+			}
+			NotifyAcks(acks, ok)
+			ok
+		}
+	}
+}
+
+fun FlushBatchCustom(
+	batch: WriteBatch,
+	transport: CustomTransport,
+	batchBuf: List[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	match batch {
+		.Closed => false
+		.Single(payload, ack) => {
+			let ok = FlushSinglePayloadCustom(payload, transport, wb, counters, shard)
+			NotifyAck(ack, ok)
+			ok
+		}
+		.Coalesced(_, acks) => {
+			let ok = if batchBuf.Len() == 0 {
+				true
+			} else {
+				WriteAllCustom(transport.writeAll, batchBuf.AsSlice(), wb, counters, shard)
+			}
+			NotifyAcks(acks, ok)
+			ok
+		}
+	}
+}
+
+fun WriteAllTcpDirect(
+	var tcp: net.TcpStream,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	let total = data.Len()
+	if total <= 0 {
+		return true
+	}
+	match tcp.Write(data) {
+		.Ok(n) => {
+			if n == total {
+				wb.RecordSyscall(n)
+				RecordCounterBytesOut(counters, shard, n)
+				return true
+			}
+			if n <= 0 {
+				return false
+			}
+			wb.RecordSyscall(n)
+			RecordCounterBytesOut(counters, shard, n)
+			WriteAllTcpStream(var tcp, data[n..total], wb, counters, shard)
+		}
+		.Err(e) => {
+			if e.kind == .Interrupted {
+				WriteAllTcpStream(var tcp, data, wb, counters, shard)
+			} else {
+				false
+			}
+		}
+	}
+}
+
+fun WriteDirectSlice(
+	tr: DirectTransport,
+	data: Slice[U8],
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	if data.Len() <= 0 {
+		return true
+	}
+	match tr {
+		.Plain(tcp) => {
+			var t = tcp
+			WriteAllTcpDirect(var t, data, wb, counters, shard)
+		}
+		.Tls(tsBox) => WriteAllTlsStream(var *tsBox, data, wb, counters, shard)
+		.Custom(ct) => WriteAllCustom(ct.writeAll, data, wb, counters, shard)
+	}
+}
+
+fun WriteDirectVectored(
+	tr: DirectTransport,
+	bufs: Slice[Slice[U8]],
+	totalBytes: I64,
+	wb: WriteBuffer,
+	counters: ?^MonitorCounters,
+	shard: ?^CounterShard,
+) -> Bool {
+	if totalBytes <= 0 || bufs.Len() == 0 {
+		return true
+	}
+	match tr {
+		.Plain(tcp) => {
+			var t = tcp
+			match t.WriteAllVectored(bufs) {
+				.Ok(_) => {
+					wb.RecordSyscall(totalBytes)
+					RecordCounterBytesOut(counters, shard, totalBytes)
+					true
+				}
+				.Err(_) => false
+			}
+		}
+		.Tls(tsBox) => {
+			var i: I64 = 0
+			for i < bufs.Len() {
+				let sl = bufs[i]
+				if sl.Len() > 0 {
+					if !WriteAllTlsStream(var *tsBox, sl, wb, counters, shard) {
+						return false
+					}
+				}
+				i += 1
+			}
+			true
+		}
+		.Custom(ct) => {
+			match ct.writeVectored {
+				.Some(wv) => match wv(bufs) {
+					.Ok(_) => {
+						wb.RecordSyscall(totalBytes)
+						RecordCounterBytesOut(counters, shard, totalBytes)
+						return true
+					}
+					.Err(_) => return false
+				}
+				.None => {}
+			}
+			let writeAll = ct.writeAll
+			var i: I64 = 0
+			for i < bufs.Len() {
+				let sl = bufs[i]
+				if sl.Len() > 0 {
+					if !WriteAllCustom(writeAll, sl, wb, counters, shard) {
+						return false
+					}
+				}
+				i += 1
+			}
+			true
+		}
+	}
+}
+
+fun MaybeShrinkDirectOutBuf(d: ^DirectOutState) {
+	if (*d).maxRetain > 0 && (*d).outBuf.Cap() > (*d).maxRetain {
+		(*d).outBuf = List[U8].WithCapacity((*d).initCap)
+	}
+}
+
+fun CommitDirectWriteMetrics(st: ^SessionState, d: ^DirectOutState, extraMsgs: I64) {
+	let msgs = (*d).pendingMsgs + extraMsgs
+	(*d).pendingMsgs = 0
+	if msgs > 0 {
+		RecordCounterMessagesOut((*st).counters, (*st).counterShard, msgs)
+	}
+	TouchWriteTimestamp(st)
+}
+
+fun FlushDirectOut(st: ^SessionState, d: ^DirectOutState) -> Unit ! SocketError {
+	let n = (*d).outBuf.Len()
+	if n == 0 {
+		if (*d).pendingMsgs > 0 {
+			CommitDirectWriteMetrics(st, d, 0)
+		}
+		return .Ok(.())
+	}
+	let ok = WriteDirectSlice((*d).transport, (*d).outBuf.AsSlice(), (*st).wb, (*st).counters, (*st).counterShard)
+	(*d).outBuf.Clear()
+	MaybeShrinkDirectOutBuf(d)
+	if !ok {
+		(*d).pendingMsgs = 0
+		(*st).closed.Store(true)
+		(*st).wb.CloseImmediate()
+		return .Err(SocketError.New(.Io, "direct write flush failed"))
+	}
+	CommitDirectWriteMetrics(st, d, 0)
+	.Ok(.())
+}
+
+fun FlushDirectOutVectored(st: ^SessionState, d: ^DirectOutState, tail: Slice[U8]) -> Unit ! SocketError {
+	let headLen = (*d).outBuf.Len()
+	let tailLen = tail.Len()
+	if headLen == 0 && tailLen == 0 {
+		return .Ok(.())
+	}
+	if tailLen == 0 {
+		return FlushDirectOut(st, d)
+	}
+	if headLen == 0 {
+		let ok = WriteDirectSlice((*d).transport, tail, (*st).wb, (*st).counters, (*st).counterShard)
+		if !ok {
+			(*d).pendingMsgs = 0
+			(*st).closed.Store(true)
+			(*st).wb.CloseImmediate()
+			return .Err(SocketError.New(.Io, "direct vectored write failed"))
+		}
+		CommitDirectWriteMetrics(st, d, 1)
+		return .Ok(.())
+	}
+	let pair: Array[Slice[U8], 2] = [(*d).outBuf.AsSlice(), tail]
+	let ok = WriteDirectVectored(
+		(*d).transport,
+		pair.AsSlice(),
+		headLen + tailLen,
+		(*st).wb,
+		(*st).counters,
+		(*st).counterShard,
+	)
+	(*d).outBuf.Clear()
+	MaybeShrinkDirectOutBuf(d)
+	if !ok {
+		(*d).pendingMsgs = 0
+		(*st).closed.Store(true)
+		(*st).wb.CloseImmediate()
+		return .Err(SocketError.New(.Io, "direct vectored write failed"))
+	}
+	CommitDirectWriteMetrics(st, d, 1)
+	.Ok(.())
+}

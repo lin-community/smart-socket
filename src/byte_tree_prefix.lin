@@ -1,0 +1,512 @@
+//! Dual-case exact match, longest-prefix, and delimiter-bounded scans for `ByteTree[V]`.
+
+@NoGC
+fun MatchFrozenDualCaseCore(core: ^ByteTreeCore, bytes: Slice[U8]) -> I32 {
+	let ints = (*core).ints
+	let n = bytes.Len()
+	if n == 0 {
+		return ints[ROOT_TABLE_LEN + 2]
+	}
+	let rawBytes = (*core).rawBytes
+	var stackOff: Array[I32, 64] = Array.Zero()
+	var stackPos: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 0
+
+	let raw0 = bytes[0]
+	let lo0 = AsciiLower(raw0)
+	let hi0 = AsciiUpper(raw0)
+	let rLo = ints[lo0 as I64]
+	let rHi = if hi0 != lo0 { ints[hi0 as I64] } else { -1i32 }
+	var off: I64 = -1
+	if rLo >= 0i32 && rHi >= 0i32 {
+		stackOff[0] = rHi
+		stackPos[0] = 0
+		sp = 1
+		off = rLo as I64
+	} else if rLo >= 0i32 {
+		off = rLo as I64
+	} else if rHi >= 0i32 {
+		off = rHi as I64
+	} else {
+		return -1i32
+	}
+
+	var pos: I64 = 0
+	for true {
+		let elen = ints[off + 1] as I64
+		var edgeOk = n - pos >= elen
+		if edgeOk && elen > 1 {
+			let estart = ints[off] as I64
+			var k: I64 = 1
+			for k < elen {
+				if AsciiLower(bytes[pos + k]) != AsciiLower(rawBytes[estart + k]) {
+					edgeOk = false
+					break
+				}
+				k += 1
+			}
+		}
+		if edgeOk {
+			pos += elen
+			if pos == n {
+				let vIdx = ints[off + 2]
+				if vIdx >= 0i32 {
+					return vIdx
+				}
+			} else {
+				let raw = bytes[pos]
+				let lo = AsciiLower(raw)
+				let hi = AsciiUpper(raw)
+				let cLo = FindFrozenChildFlat(ints, rawBytes, off, lo)
+				let cHi = if hi != lo {
+					FindFrozenChildFlat(ints, rawBytes, off, hi)
+				} else {
+					-1i32
+				}
+				if cLo >= 0i32 && cHi >= 0i32 {
+					if sp < 64 {
+						stackOff[sp] = cHi
+						stackPos[sp] = pos
+						sp += 1
+					}
+					off = cLo as I64
+					continue
+				} else if cLo >= 0i32 {
+					off = cLo as I64
+					continue
+				} else if cHi >= 0i32 {
+					off = cHi as I64
+					continue
+				}
+			}
+		}
+		if sp <= 0 {
+			return -1i32
+		}
+		sp -= 1
+		off = stackOff[sp] as I64
+		pos = stackPos[sp]
+	}
+	-1i32
+}
+
+struct CoreMatchPos {
+	valIdx: I32
+	matchedLen: I64
+}
+
+@NoGC
+fun LongestPrefixMutFastCore(core: ^ByteTreeCore, bytes: Slice[U8], fold: Bool) -> CoreMatchPos {
+	let mNodes = (*core).mutNodes
+	var bestVal: I32 = mNodes[0].valueIdx
+	var bestLen: I64 = if bestVal >= 0i32 { 0 } else { -1 }
+	var cur: I32 = 0i32
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = if fold { AsciiLower(bytes[i]) } else { bytes[i] }
+		cur = FindMutChildCore(mNodes, cur, b)
+		if cur < 0i32 {
+			break
+		}
+		i += 1
+		let vIdx = mNodes[cur as I64].valueIdx
+		if vIdx >= 0i32 {
+			bestVal = vIdx
+			bestLen = i
+		}
+	}
+	CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+}
+
+@NoGC
+fun LongestPrefixMutDualCaseCore(core: ^ByteTreeCore, bytes: Slice[U8]) -> CoreMatchPos {
+	let mNodes = (*core).mutNodes
+	var bestVal: I32 = mNodes[0].valueIdx
+	var bestLen: I64 = if bestVal >= 0i32 { 0 } else { -1 }
+	let n = bytes.Len()
+	if n == 0 {
+		return CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+	}
+	var stackNode: Array[I32, 64] = Array.Zero()
+	var stackPos: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 0
+	var cur: I32 = 0i32
+	var pos: I64 = 0
+	for true {
+		if pos < n {
+			let raw = bytes[pos]
+			let lo = AsciiLower(raw)
+			let hi = AsciiUpper(raw)
+			let cLo = FindMutChildCore(mNodes, cur, lo)
+			let cHi = if hi != lo {
+				FindMutChildCore(mNodes, cur, hi)
+			} else {
+				-1i32
+			}
+			if cLo >= 0i32 && cHi >= 0i32 {
+				if sp < 64 {
+					stackNode[sp] = cHi
+					stackPos[sp] = pos + 1
+					sp += 1
+				}
+				cur = cLo
+				pos += 1
+				let vIdx = mNodes[cur as I64].valueIdx
+				if vIdx >= 0i32 && pos > bestLen {
+					bestVal = vIdx
+					bestLen = pos
+				}
+				continue
+			} else if cLo >= 0i32 {
+				cur = cLo
+				pos += 1
+				let vIdx = mNodes[cur as I64].valueIdx
+				if vIdx >= 0i32 && pos > bestLen {
+					bestVal = vIdx
+					bestLen = pos
+				}
+				continue
+			} else if cHi >= 0i32 {
+				cur = cHi
+				pos += 1
+				let vIdx = mNodes[cur as I64].valueIdx
+				if vIdx >= 0i32 && pos > bestLen {
+					bestVal = vIdx
+					bestLen = pos
+				}
+				continue
+			}
+		}
+		if sp <= 0 {
+			break
+		}
+		sp -= 1
+		cur = stackNode[sp]
+		pos = stackPos[sp]
+		let vIdx = mNodes[cur as I64].valueIdx
+		if vIdx >= 0i32 && pos > bestLen {
+			bestVal = vIdx
+			bestLen = pos
+		}
+	}
+	CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+}
+
+@NoGC
+fun LongestPrefixFrozenExactCore(core: ^ByteTreeCore, bytes: Slice[U8]) -> CoreMatchPos {
+	let ints = (*core).ints
+	var bestVal: I32 = ints[ROOT_TABLE_LEN + 2]
+	var bestLen: I64 = if bestVal >= 0i32 { 0 } else { -1 }
+	let n = bytes.Len()
+	if n == 0 {
+		return CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+	}
+	let rawBytes = (*core).rawBytes
+	fixed (bytes, ints, rawBytes) {
+		// SAFETY: `bytes`, `ints`, and `rawBytes` are pinned by `fixed`; `n - pos >= elen` bounds `bp[pos + k]`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			let ip = ints.AsPtr()
+			let rp = rawBytes.AsPtr()
+			var off = ip[bp[0] as I64] as I64
+			var pos: I64 = 0
+			for off >= 0 {
+				let elen = ip[off + 1] as I64
+				if n - pos < elen {
+					break
+				}
+				if elen > 1 {
+					if !mem.Equal(bp + pos + 1, rp + ip[off] as I64 + 1, elen - 1) {
+						break
+					}
+				}
+				pos += elen
+				let vIdx = ip[off + 2]
+				if vIdx >= 0i32 {
+					bestVal = vIdx
+					bestLen = pos
+				}
+				if pos == n {
+					break
+				}
+				off = FindFrozenChildPtr(ip, rp, off, bp[pos]) as I64
+			}
+		}
+	}
+	CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+}
+
+@NoGC
+fun LongestPrefixFrozenFoldCore(core: ^ByteTreeCore, bytes: Slice[U8]) -> CoreMatchPos {
+	let ints = (*core).ints
+	var bestVal: I32 = ints[ROOT_TABLE_LEN + 2]
+	var bestLen: I64 = if bestVal >= 0i32 { 0 } else { -1 }
+	let n = bytes.Len()
+	if n == 0 {
+		return CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+	}
+	let rawBytes = (*core).rawBytes
+	fixed (bytes, ints, rawBytes) {
+		// SAFETY: `bytes`, `ints`, and `rawBytes` are pinned by `fixed`; `n - pos >= elen` bounds `bp[pos + k]`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			let ip = ints.AsPtr()
+			let rp = rawBytes.AsPtr()
+			let b0 = bp[0]
+			let f0 = if b0 >= b'A' && b0 <= b'Z' {
+				b0 + 32u8
+			} else {
+				b0
+			}
+			var off = ip[f0 as I64] as I64
+			var pos: I64 = 0
+			for off >= 0 {
+				let elen = ip[off + 1] as I64
+				if n - pos < elen {
+					break
+				}
+				if elen > 1 {
+					if !EdgesEqualFoldPtr(bp + pos, rp + ip[off] as I64, elen) {
+						break
+					}
+				}
+				pos += elen
+				let vIdx = ip[off + 2]
+				if vIdx >= 0i32 {
+					bestVal = vIdx
+					bestLen = pos
+				}
+				if pos == n {
+					break
+				}
+				let nb = bp[pos]
+				let fnB = if nb >= b'A' && nb <= b'Z' {
+					nb + 32u8
+				} else {
+					nb
+				}
+				off = FindFrozenChildPtr(ip, rp, off, fnB) as I64
+			}
+		}
+	}
+	CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+}
+
+@NoGC
+fun LongestPrefixFrozenDualCaseCore(core: ^ByteTreeCore, bytes: Slice[U8]) -> CoreMatchPos {
+	let ints = (*core).ints
+	var bestVal: I32 = ints[ROOT_TABLE_LEN + 2]
+	var bestLen: I64 = if bestVal >= 0i32 { 0 } else { -1 }
+	let n = bytes.Len()
+	if n == 0 {
+		return CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+	}
+	let rawBytes = (*core).rawBytes
+	var stackOff: Array[I32, 64] = Array.Zero()
+	var stackPos: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 0
+
+	let raw0 = bytes[0]
+	let lo0 = AsciiLower(raw0)
+	let hi0 = AsciiUpper(raw0)
+	let rLo = ints[lo0 as I64]
+	let rHi = if hi0 != lo0 { ints[hi0 as I64] } else { -1i32 }
+	var off: I64 = -1
+	if rLo >= 0i32 && rHi >= 0i32 {
+		stackOff[0] = rHi
+		stackPos[0] = 0
+		sp = 1
+		off = rLo as I64
+	} else if rLo >= 0i32 {
+		off = rLo as I64
+	} else if rHi >= 0i32 {
+		off = rHi as I64
+	} else {
+		return CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+	}
+
+	var pos: I64 = 0
+	for true {
+		let elen = ints[off + 1] as I64
+		var edgeOk = n - pos >= elen
+		if edgeOk && elen > 1 {
+			let estart = ints[off] as I64
+			var k: I64 = 1
+			for k < elen {
+				if AsciiLower(bytes[pos + k]) != AsciiLower(rawBytes[estart + k]) {
+					edgeOk = false
+					break
+				}
+				k += 1
+			}
+		}
+		if edgeOk {
+			pos += elen
+			let vIdx = ints[off + 2]
+			if vIdx >= 0i32 && pos > bestLen {
+				bestVal = vIdx
+				bestLen = pos
+			}
+			if pos < n {
+				let raw = bytes[pos]
+				let lo = AsciiLower(raw)
+				let hi = AsciiUpper(raw)
+				let cLo = FindFrozenChildFlat(ints, rawBytes, off, lo)
+				let cHi = if hi != lo {
+					FindFrozenChildFlat(ints, rawBytes, off, hi)
+				} else {
+					-1i32
+				}
+				if cLo >= 0i32 && cHi >= 0i32 {
+					if sp < 64 {
+						stackOff[sp] = cHi
+						stackPos[sp] = pos
+						sp += 1
+					}
+					off = cLo as I64
+					continue
+				} else if cLo >= 0i32 {
+					off = cLo as I64
+					continue
+				} else if cHi >= 0i32 {
+					off = cHi as I64
+					continue
+				}
+			}
+		}
+		if sp <= 0 {
+			break
+		}
+		sp -= 1
+		off = stackOff[sp] as I64
+		pos = stackPos[sp]
+	}
+	CoreMatchPos{ valIdx: bestVal; matchedLen: bestLen }
+}
+
+@NoGC
+fun MatchUntilFrozenExactCore(core: ^ByteTreeCore, bytes: Slice[U8], delim: U8) -> CoreMatchPos {
+	let ints = (*core).ints
+	let n = bytes.Len()
+	if n == 0 {
+		return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+	}
+	let rawBytes = (*core).rawBytes
+	fixed (bytes, ints, rawBytes) {
+		// SAFETY: `bytes`, `ints`, and `rawBytes` are pinned by `fixed`; `n - pos > elen` bounds `bp[pos..pos+elen]`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			let ip = ints.AsPtr()
+			let rp = rawBytes.AsPtr()
+			let b0 = bp[0]
+			if b0 == delim {
+				return CoreMatchPos{ valIdx: ip[ROOT_TABLE_LEN + 2]; matchedLen: 0 }
+			}
+			var off = ip[b0 as I64] as I64
+			if off < 0 {
+				return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+			}
+			var pos: I64 = 0
+			for true {
+				let elen = ip[off + 1] as I64
+				if n - pos <= elen {
+					return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+				}
+				if elen > 1 {
+					let ep = rp + ip[off] as I64
+					let sp = bp + pos
+					var k: I64 = 1
+					for k < elen {
+						let ib = sp[k]
+						if ib == delim || ib != ep[k] {
+							return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+						}
+						k += 1
+					}
+				}
+				pos += elen
+				let nextRaw = bp[pos]
+				if nextRaw == delim {
+					return CoreMatchPos{ valIdx: ip[off + 2]; matchedLen: pos }
+				}
+				off = FindFrozenChildPtr(ip, rp, off, nextRaw) as I64
+				if off < 0 {
+					return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+				}
+			}
+		}
+	}
+	CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+}
+
+@NoGC
+fun MatchUntilFrozenFoldCore(core: ^ByteTreeCore, bytes: Slice[U8], delim: U8) -> CoreMatchPos {
+	let ints = (*core).ints
+	let n = bytes.Len()
+	if n == 0 {
+		return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+	}
+	let rawBytes = (*core).rawBytes
+	fixed (bytes, ints, rawBytes) {
+		// SAFETY: `bytes`, `ints`, and `rawBytes` are pinned by `fixed`; `n - pos > elen` bounds `bp[pos..pos+elen]`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			let ip = ints.AsPtr()
+			let rp = rawBytes.AsPtr()
+			let b0 = bp[0]
+			if b0 == delim {
+				return CoreMatchPos{ valIdx: ip[ROOT_TABLE_LEN + 2]; matchedLen: 0 }
+			}
+			let f0 = if b0 >= b'A' && b0 <= b'Z' {
+				b0 + 32u8
+			} else {
+				b0
+			}
+			var off = ip[f0 as I64] as I64
+			if off < 0 {
+				return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+			}
+			var pos: I64 = 0
+			for true {
+				let elen = ip[off + 1] as I64
+				if n - pos <= elen {
+					return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+				}
+				if elen > 1 {
+					let ep = rp + ip[off] as I64
+					let sp = bp + pos
+					var k: I64 = 1
+					for k < elen {
+						let ib = sp[k]
+						if ib == delim {
+							return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+						}
+						let eb = ep[k]
+						if ib != eb {
+							if (ib | 32u8) != eb || ib < b'A' || ib > b'Z' {
+								return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+							}
+						}
+						k += 1
+					}
+				}
+				pos += elen
+				let nextRaw = bp[pos]
+				if nextRaw == delim {
+					return CoreMatchPos{ valIdx: ip[off + 2]; matchedLen: pos }
+				}
+				let fnB = if nextRaw >= b'A' && nextRaw <= b'Z' {
+					nextRaw + 32u8
+				} else {
+					nextRaw
+				}
+				off = FindFrozenChildPtr(ip, rp, off, fnB) as I64
+				if off < 0 {
+					return CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+				}
+			}
+		}
+	}
+	CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+}

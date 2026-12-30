@@ -1,0 +1,470 @@
+//! Flat radix freeze compiler and public `ByteTree[V]` handle API.
+
+fun FreezeCore(core: ^ByteTreeCore) {
+	if (*core).frozen {
+		return
+	}
+	let ints = (*core).ints
+	let rawBytes = (*core).rawBytes
+	ints.Clear()
+	rawBytes.Clear()
+
+	// 1. Reserve 256-entry root jump table at ints[0..256].
+	ints.Reserve(ROOT_TABLE_LEN + NODE_STRIDE * 16)
+	var ri: I64 = 0
+	for ri < ROOT_TABLE_LEN {
+		ints.Push(-1i32)
+		ri += 1
+	}
+
+	// 2. Root node record at ints[256..263].
+	ints.Push(0i32)
+	ints.Push(0i32)
+	ints.Push((*core).mutNodes[0].valueIdx)
+	ints.Push(0i32)
+	ints.Push(0i32)
+	ints.Push(0i32)
+	ints.Push(0i32)
+	var nodeCount: I64 = 1
+
+	let work = List[FreezeWorkItem].WithCapacity(16)
+	work.Push(FreezeWorkItem{ nodeOff: ROOT_NODE_OFF; mutIdx: 0i32 })
+	let scratchPairs = List[MutChildPair].WithCapacity(32)
+	let scratchChildOffs = List[I32].WithCapacity(32)
+
+	var wi: I64 = 0
+	for wi < work.Len() {
+		let item = work[wi]
+		wi += 1
+
+		scratchPairs.Clear()
+		var ch = (*core).mutNodes[item.mutIdx as I64].firstChild
+		for ch >= 0i32 {
+			let cn = (*core).mutNodes[ch as I64]
+			scratchPairs.Push(MutChildPair{ byteVal: cn.byteVal; nodeIdx: ch })
+			ch = cn.nextSibling
+		}
+		let cCount = scratchPairs.Len()
+		if cCount == 0 {
+			continue
+		}
+
+		// Insertion sort children ascending by byteVal (cCount <= 256).
+		var si: I64 = 1
+		for si < cCount {
+			let keyPair = scratchPairs[si]
+			var sj = si - 1
+			for sj >= 0 && scratchPairs[sj].byteVal > keyPair.byteVal {
+				scratchPairs[sj + 1] = scratchPairs[sj]
+				sj -= 1
+			}
+			scratchPairs[sj + 1] = keyPair
+			si += 1
+		}
+
+		// Create path-compressed child node records in `ints`.
+		scratchChildOffs.Clear()
+		var ci: I64 = 0
+		for ci < cCount {
+			let pair = scratchPairs[ci]
+			let eStart = rawBytes.Len() as I32
+			var mCur = pair.nodeIdx
+			rawBytes.Push((*core).mutNodes[mCur as I64].byteVal)
+			for (*core).mutNodes[mCur as I64].valueIdx < 0i32 && (*core).mutNodes[mCur as I64].childCount == 1i32 {
+				mCur = (*core).mutNodes[mCur as I64].firstChild
+				rawBytes.Push((*core).mutNodes[mCur as I64].byteVal)
+			}
+			let eLen = rawBytes.Len() as I32 - eStart
+			let childOff = ints.Len() as I32
+			ints.Push(eStart)
+			ints.Push(eLen)
+			ints.Push((*core).mutNodes[mCur as I64].valueIdx)
+			ints.Push(0i32)
+			ints.Push(0i32)
+			ints.Push(0i32)
+			ints.Push(0i32)
+			nodeCount += 1
+			scratchChildOffs.Push(childOff)
+			if (*core).mutNodes[mCur as I64].childCount > 0i32 {
+				work.Push(FreezeWorkItem{ nodeOff: childOff; mutIdx: mCur })
+			}
+			ci += 1
+		}
+
+		let minB = scratchPairs[0].byteVal
+		let maxB = scratchPairs[cCount - 1].byteVal
+		let cbStart = rawBytes.Len() as I32
+		ci = 0
+		for ci < cCount {
+			let b = scratchPairs[ci].byteVal
+			rawBytes.Push(b)
+			if item.nodeOff == ROOT_NODE_OFF {
+				ints[b as I64] = scratchChildOffs[ci]
+			}
+			ci += 1
+		}
+
+		let span = maxB as I64 - minB as I64 + 1
+		let useDense = item.nodeOff != ROOT_NODE_OFF && cCount >= 4 && span <= 128
+		let cjStart = ints.Len() as I32
+		if useDense {
+			var di: I64 = 0
+			for di < span {
+				ints.Push(-1i32)
+				di += 1
+			}
+			ci = 0
+			for ci < cCount {
+				let rel = (scratchPairs[ci].byteVal - minB) as I64
+				ints[cjStart as I64 + rel] = scratchChildOffs[ci]
+				ci += 1
+			}
+		} else {
+			ci = 0
+			for ci < cCount {
+				ints.Push(scratchChildOffs[ci])
+				ci += 1
+			}
+		}
+
+		let packed = ((if useDense { 0x10000 } else { 0 }) | ((maxB as I64) << 8) | (minB as I64)) as I32
+		let pOff = item.nodeOff as I64
+		ints[pOff + 3] = cCount as I32
+		ints[pOff + 4] = cbStart
+		ints[pOff + 5] = cjStart
+		ints[pOff + 6] = packed
+	}
+
+	(*core).mutNodes.Clear()
+	(*core).frozenNodeCount = nodeCount
+	(*core).frozen = true
+	(*core).mode = if (*core).asciiFold {
+		MODE_FROZEN_FOLD
+	} else {
+		MODE_FROZEN_EXACT
+	}
+}
+
+/// Flat zero-allocation byte-sequence radix trie mapping `Slice[U8]` keys to `V`.
+///
+/// Build the tree with `Insert` / `InsertString` / `InsertAsciiFold`, then call `Freeze()`
+/// to compact all paths into a cache-resident 2-array flat layout safe for lock-free
+/// concurrent reads across any number of coroutines.
+pub struct ByteTree[V] {
+	core: ^ByteTreeCore
+	values: List[V]
+}
+
+def[V] ByteTree[V] {
+	/// Creates an empty exact-matching `ByteTree[V]`.
+	pub fun New() -> ByteTree[V] {
+		let mutNodes = List[MutByteTreeNode].WithCapacity(16)
+		mutNodes.Push(MutByteTreeNode{
+			byteVal: 0u8
+			valueIdx: -1i32
+			firstChild: -1i32
+			nextSibling: -1i32
+			childCount: 0i32
+		})
+		let core = box ByteTreeCore{
+			mode: MODE_MUTABLE
+			asciiFold: false
+			frozen: false
+			hasUpperKeys: false
+			len: 0
+			frozenNodeCount: 0
+			mutNodes: mutNodes
+			ints: List[I32].New()
+			rawBytes: List[U8].New()
+		}
+		ByteTree[V]{ core: core; values: List[V].New() }
+	}
+
+	/// Creates an empty ASCII case-insensitive `ByteTree[V]` (folds `'A'..'Z'` to `'a'..'z'`).
+	///
+	/// Ideal for HTTP header names and case-insensitive protocol keywords: `Insert` folds keys
+	/// once at build time so both `Match` and `MatchAsciiFold` execute on the single-branch fast path.
+	pub fun NewAsciiFold() -> ByteTree[V] {
+		let tree = ByteTree[V].New()
+		(*tree.core).asciiFold = true
+		tree
+	}
+
+	/// Returns the number of distinct keys stored in this tree.
+	@NoGC
+	pub fun Len(self) -> I64 {
+		(*self.core).len
+	}
+
+	/// Returns `true` if no keys have been inserted.
+	@NoGC
+	pub fun IsEmpty(self) -> Bool {
+		(*self.core).len == 0
+	}
+
+	/// Returns `true` once `Freeze()` has compacted and locked the tree for concurrent reads.
+	@NoGC
+	pub fun IsFrozen(self) -> Bool {
+		(*self.core).frozen
+	}
+
+	/// Returns the number of nodes in the active flat backing pool.
+	@NoGC
+	pub fun NodeCount(self) -> I64 {
+		let core = self.core
+		if (*core).frozen {
+			(*core).frozenNodeCount
+		} else {
+			(*core).mutNodes.Len()
+		}
+	}
+
+	fun InsertInternal(self, key: Slice[U8], value: V, fold: Bool) -> Unit ! SocketError {
+		let core = self.core
+		if (*core).frozen {
+			return .Err(SocketError.New(.InvalidInput, "cannot insert into frozen ByteTree"))
+		}
+		var cur: I32 = 0i32
+		let n = key.Len()
+		var i: I64 = 0
+		for i < n {
+			let raw = key[i]
+			let b = if fold { AsciiLower(raw) } else { raw }
+			if !fold && b >= b'A' && b <= b'Z' {
+				(*core).hasUpperKeys = true
+			}
+			var child = (*core).mutNodes[cur as I64].firstChild
+			var found: I32 = -1i32
+			for child >= 0i32 {
+				let cn = (*core).mutNodes[child as I64]
+				if cn.byteVal == b {
+					found = child
+					break
+				}
+				child = cn.nextSibling
+			}
+			if found < 0i32 {
+				let newIdx = (*core).mutNodes.Len() as I32
+				var parent = (*core).mutNodes[cur as I64]
+				(*core).mutNodes.Push(MutByteTreeNode{
+					byteVal: b
+					valueIdx: -1i32
+					firstChild: -1i32
+					nextSibling: parent.firstChild
+					childCount: 0i32
+				})
+				parent.firstChild = newIdx
+				parent.childCount += 1i32
+				(*core).mutNodes[cur as I64] = parent
+				found = newIdx
+			}
+			cur = found
+			i += 1
+		}
+		var leaf = (*core).mutNodes[cur as I64]
+		if leaf.valueIdx >= 0i32 {
+			self.values[leaf.valueIdx as I64] = value
+		} else {
+			let vIdx = self.values.Len() as I32
+			self.values.Push(value)
+			leaf.valueIdx = vIdx
+			(*core).mutNodes[cur as I64] = leaf
+			(*core).len += 1
+		}
+		.Ok(.())
+	}
+
+	/// Inserts or updates `key` with `value` (folds ASCII automatically when constructed with `NewAsciiFold`).
+	pub fun Insert(self, key: Slice[U8], value: V) -> Unit ! SocketError {
+		self.InsertInternal(key, value, (*self.core).asciiFold)
+	}
+
+	/// Convenience wrapper inserting UTF-8 bytes of `key` with `value`.
+	pub fun InsertString(self, key: String, value: V) -> Unit ! SocketError {
+		self.InsertInternal(key.Bytes(), value, (*self.core).asciiFold)
+	}
+
+	/// Inserts or updates `key` after folding ASCII `'A'..'Z'` to `'a'..'z'`.
+	pub fun InsertAsciiFold(self, key: Slice[U8], value: V) -> Unit ! SocketError {
+		self.InsertInternal(key, value, true)
+	}
+
+	/// Compacts the trie into path-compressed radix edges, a 256-entry O(1) root jump table,
+	/// and O(1) dense child tables, locking the tree for zero-lock concurrent reads.
+	///
+	/// Calling `Freeze()` on an already-frozen tree is a safe no-op.
+	pub fun Freeze(self) {
+		FreezeCore(self.core)
+	}
+
+	/// Looks up an exact byte sequence with zero heap allocations (`@NoGC`).
+	///
+	/// If the tree was created with `NewAsciiFold()`, ASCII letters in `bytes` are folded automatically.
+	@Inline
+	@NoGC
+	pub fun Match(self, bytes: Slice[U8]) -> ?V {
+		let core = self.core
+		let m = (*core).mode
+		let idx = if m == MODE_FROZEN_EXACT {
+			MatchFrozenExactCore(core, bytes)
+		} else if m == MODE_FROZEN_FOLD {
+			MatchFrozenFoldCore(core, bytes)
+		} else if (*core).len == 0 {
+			-1i32
+		} else {
+			MatchMutFastCore(core, bytes, (*core).asciiFold)
+		}
+		if idx >= 0i32 {
+			.Some(self.values[idx as I64])
+		} else {
+			.None
+		}
+	}
+
+	/// Looks up `bytes` with ASCII case-insensitive matching (`'A'..'Z'` == `'a'..'z'`) and zero heap allocations (`@NoGC`).
+	@Inline
+	@NoGC
+	pub fun MatchAsciiFold(self, bytes: Slice[U8]) -> ?V {
+		let core = self.core
+		let idx = if (*core).frozen {
+			if !(*core).hasUpperKeys {
+				MatchFrozenFoldCore(core, bytes)
+			} else {
+				MatchFrozenDualCaseCore(core, bytes)
+			}
+		} else if (*core).len == 0 {
+			-1i32
+		} else if !(*core).hasUpperKeys {
+			MatchMutFastCore(core, bytes, true)
+		} else {
+			MatchMutDualCaseCore(core, bytes)
+		}
+		if idx >= 0i32 {
+			.Some(self.values[idx as I64])
+		} else {
+			.None
+		}
+	}
+
+	/// Finds the longest stored key that is a prefix of `bytes` (`@NoGC`, zero allocations).
+	@Inline
+	@NoGC
+	pub fun MatchLongestPrefix(self, bytes: Slice[U8]) -> ?ByteTreeMatch[V] {
+		let core = self.core
+		let m = (*core).mode
+		let res = if m == MODE_FROZEN_EXACT {
+			LongestPrefixFrozenExactCore(core, bytes)
+		} else if m == MODE_FROZEN_FOLD {
+			LongestPrefixFrozenFoldCore(core, bytes)
+		} else if (*core).len == 0 {
+			CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+		} else {
+			LongestPrefixMutFastCore(core, bytes, (*core).asciiFold)
+		}
+		if res.valIdx >= 0i32 {
+			.Some(ByteTreeMatch[V]{ value: self.values[res.valIdx as I64]; matchedLen: res.matchedLen })
+		} else {
+			.None
+		}
+	}
+
+	/// Finds the longest stored key that is an ASCII case-insensitive prefix of `bytes` (`@NoGC`, zero allocations).
+	@Inline
+	@NoGC
+	pub fun MatchLongestPrefixAsciiFold(self, bytes: Slice[U8]) -> ?ByteTreeMatch[V] {
+		let core = self.core
+		let res = if (*core).frozen {
+			if !(*core).hasUpperKeys {
+				LongestPrefixFrozenFoldCore(core, bytes)
+			} else {
+				LongestPrefixFrozenDualCaseCore(core, bytes)
+			}
+		} else if (*core).len == 0 {
+			CoreMatchPos{ valIdx: -1i32; matchedLen: 0 }
+		} else if !(*core).hasUpperKeys {
+			LongestPrefixMutFastCore(core, bytes, true)
+		} else {
+			LongestPrefixMutDualCaseCore(core, bytes)
+		}
+		if res.valIdx >= 0i32 {
+			.Some(ByteTreeMatch[V]{ value: self.values[res.valIdx as I64]; matchedLen: res.matchedLen })
+		} else {
+			.None
+		}
+	}
+
+	/// Single-pass lookup matching bytes from offset `0` up to (not including) the first `delim` byte (`@NoGC`).
+	///
+	/// Ideal for parsing delimited wire tokens such as HTTP methods (`delim = b' '`) or header names
+	/// (`delim = b':'`) without scanning for the delimiter first. Returns `.None` if `delim` is not found
+	/// immediately after a matching key.
+	@Inline
+	@NoGC
+	pub fun MatchUntil(self, bytes: Slice[U8], delim: U8) -> ?ByteTreeMatch[V] {
+		let core = self.core
+		let m = (*core).mode
+		if m == MODE_FROZEN_EXACT {
+			let res = MatchUntilFrozenExactCore(core, bytes, delim)
+			return if res.valIdx >= 0i32 {
+				.Some(ByteTreeMatch[V]{ value: self.values[res.valIdx as I64]; matchedLen: res.matchedLen })
+			} else {
+				.None
+			}
+		}
+		if m == MODE_FROZEN_FOLD {
+			let res = MatchUntilFrozenFoldCore(core, bytes, delim)
+			return if res.valIdx >= 0i32 {
+				.Some(ByteTreeMatch[V]{ value: self.values[res.valIdx as I64]; matchedLen: res.matchedLen })
+			} else {
+				.None
+			}
+		}
+		if (*core).len == 0 {
+			return .None
+		}
+		let n = bytes.Len()
+		var i: I64 = 0
+		for i < n && bytes[i] != delim {
+			i += 1
+		}
+		if i >= n {
+			return .None
+		}
+		let idx = MatchMutFastCore(core, bytes[0..i], (*core).asciiFold)
+		if idx >= 0i32 {
+			.Some(ByteTreeMatch[V]{ value: self.values[idx as I64]; matchedLen: i })
+		} else {
+			.None
+		}
+	}
+
+	/// Single-pass ASCII case-insensitive lookup matching bytes up to (not including) the first `delim` byte (`@NoGC`).
+	@Inline
+	@NoGC
+	pub fun MatchUntilAsciiFold(self, bytes: Slice[U8], delim: U8) -> ?ByteTreeMatch[V] {
+		let core = self.core
+		if (*core).frozen && !(*core).hasUpperKeys {
+			let res = MatchUntilFrozenFoldCore(core, bytes, delim)
+			return if res.valIdx >= 0i32 {
+				.Some(ByteTreeMatch[V]{ value: self.values[res.valIdx as I64]; matchedLen: res.matchedLen })
+			} else {
+				.None
+			}
+		}
+		if (*core).len == 0 {
+			return .None
+		}
+		let n = bytes.Len()
+		var i: I64 = 0
+		for i < n && bytes[i] != delim {
+			i += 1
+		}
+		if i >= n {
+			return .None
+		}
+		match self.MatchAsciiFold(bytes[0..i]) {
+			.Some(v) => .Some(ByteTreeMatch[V]{ value: v; matchedLen: i })
+			.None => .None
+		}
+	}
+}

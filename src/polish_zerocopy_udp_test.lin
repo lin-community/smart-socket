@@ -1,0 +1,443 @@
+//! Zero-copy vectored/SendFile/SpliceTo/SharedBytes fan-out and UDP anti-flood `--race` tests.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.fs
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+// Verifies zero-copy WriteVectoredPair/HeadShared empty-slice edges, SendFile range/EOF (with t.TempDir()),
+// HijackedConn.SpliceTo proxy loopback, and concurrent multi-session SharedBytes fan-out under --race.
+@Test
+fun TestZeroCopyEdgesSpliceToAndConcurrentSharedFanOut(t: ^testing.Test) {
+	// 1. Empty-slice edges on WriteBuffer vectored APIs.
+	let wb = WriteBuffer.New(16, 65_536, .Block)
+	var e1 = List[U8].New()
+	var e2 = List[U8].New()
+	_ = t.AssertOk(wb.EnqueueVectoredPair(var e1, var e2, true))
+	t.Equal(wb.QueueLen(), 0)
+
+	var e3 = List[U8].New()
+	var nonEmpty = List[U8].New()
+	nonEmpty.AppendSlice(b"ONLY-SECOND")
+	_ = t.AssertOk(wb.EnqueueVectoredPair(var e3, var nonEmpty, true))
+
+	var onlyHead = List[U8].New()
+	onlyHead.AppendSlice(b"ONLY-HEAD")
+	let emptyShared = SharedBytes.FromString("")
+	_ = t.AssertOk(wb.EnqueueVectoredHeadShared(var onlyHead, emptyShared, true))
+
+	var emptyHead = List[U8].New()
+	let nonEmptyShared = SharedBytes.FromString("ONLY-SHARED")
+	_ = t.AssertOk(wb.EnqueueVectoredHeadShared(var emptyHead, nonEmptyShared, true))
+
+	var batchBuf = List[U8].New()
+	var carry: ?WriteItem = .None
+	let wantSingle: Array[String, 3] = ["ONLY-SECOND", "ONLY-HEAD", "ONLY-SHARED"]
+	var wi: I64 = 0
+	for wi < 3 {
+		match wb.TryDrainWriteBatch(var batchBuf, var carry) {
+			.Single(payload, _) => {
+				t.Assert(!payload.IsDirectOnly())
+				t.Equal(String.FromBytes(payload.AsSlice()), wantSingle[wi])
+			}
+			_ => t.Fail("expected Single collapsed payload at " + wi.ToString())
+		}
+		wi += 1
+	}
+
+	// 2. Immediate Close(true) drains pending Flush ack channels fast (< 500ms) instead of timing out.
+	let wbImm = WriteBuffer.New(8, 1024, .Block)
+	let ack1 = Channel[Bool].New(1)
+	let ack2 = Channel[Bool].New(1)
+	_ = t.AssertOk(wbImm.Enqueue(b"pending", false))
+	_ = t.AssertOk(wbImm.EnqueueFlushAck(ack1))
+	_ = t.AssertOk(wbImm.EnqueueFlushAck(ack2))
+	wbImm.CloseImmediate()
+	match wbImm.WaitAndDrainWriteBatch(var batchBuf, var carry) {
+		.Closed => {}
+		_ => t.Fail("expected Closed on immediate close")
+	}
+	match ack1.RecvTimeoutMs(200) {
+		.Ok(ok) => t.Assert(!ok, "expected false ack1 on immediate close")
+		_ => t.Fail("ack1 was not woken on immediate close")
+	}
+	match ack2.RecvTimeoutMs(200) {
+		.Ok(ok) => t.Assert(!ok, "expected false ack2 on immediate close")
+		_ => t.Fail("ack2 was not woken on immediate close")
+	}
+
+	// 3. SendFile range + count=-1 (until EOF) + past-EOF using Windows-safe t.TempDir().
+	let tmpDir = t.TempDir()
+	let path = tmpDir + "/range_eof_test.bin"
+	let fileBytes = MakeDeterministicPattern(20_000, 19u8)
+	_ = t.AssertOk(fs.WriteBytes(path, fileBytes.AsSlice()))
+	defer {
+		_ = fs.Remove(path)
+	}
+	let acc = List[U8].New()
+	let sentToEof = t.AssertOk(SendFileFallback(path, 15_000, -1) { chunk =>
+		acc.AppendSlice(chunk)
+		.Ok(.())
+	})
+	t.Equal(sentToEof, 5_000)
+	AssertBytesEqual(t, acc.AsSlice(), fileBytes.AsSlice()[15_000..20_000])
+	let pastEof = t.AssertOk(SendFileFallback(path, 25_000, -1, _c => .Ok(.())))
+	t.Equal(pastEof, 0)
+
+	// 4. HijackedConn.SpliceTo proxy loopback (client -> proxy hijacked SpliceTo -> backend).
+	let backendListener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let backendPort = backendListener.Port()
+	let splicePayload = MakeDeterministicPattern(131_072, 77u8)
+	let backendDone = Channel[Bool].New(1)
+	let backendTask = spawn {
+		var l = backendListener
+		let ok = match l.Accept() {
+			.Ok(s0) => {
+				var s = s0
+				let rx = ReadExactVectored(var s, splicePayload.Len())
+				s.Close()
+				match rx {
+					.Ok(got) => {
+						var same = got.Len() == splicePayload.Len()
+						var idx: I64 = 0
+						for same && idx < got.Len() {
+							if got[idx] != splicePayload[idx] {
+								same = false
+							}
+							idx += 1
+						}
+						same
+					}
+					.Err(_) => false
+				}
+			}
+			.Err(_) => false
+		}
+		l.Close()
+		_ = backendDone.TrySend(ok)
+	}
+
+	let spliceCopied = Channel[I64].New(1)
+	var proxySrv = QuickServer[String].New(LineProtocol(128), MessageProcessor[String].FromHandler { s, line =>
+		if line == "SPLICE" {
+			var sm = s
+			if let .Ok(srcHc) = sm.Hijack() {
+				let backAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), backendPort)
+				if let .Ok(dstTcp) = net.TcpStream.Connect(backAddr) {
+					let dstHc = HijackedConn.Plain(dstTcp, List[U8].New())
+					// Flush any initial pipelined tail bytes first, then splice live stream.
+					var tailLen: I64 = 0
+					match srcHc {
+						.Plain(_, tail) => {
+							if tail.Len() > 0 {
+								var dt = dstTcp
+								_ = WriteAllRawTcp(var dt, tail.AsSlice())
+								tailLen = tail.Len()
+							}
+						}
+						_ => {}
+					}
+					let n = match srcHc.SpliceTo(dstHc, -1) {
+						.Ok(v) => v
+						.Err(_) => -1
+					}
+					_ = spliceCopied.TrySend(tailLen + n)
+					match srcHc {
+						.Plain(st, _) => {
+							var stc = st
+							stc.Close()
+						}
+						_ => {}
+					}
+					var dtc = dstTcp
+					dtc.Close()
+				}
+			}
+		}
+	})
+	_ = t.AssertOk(proxySrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(proxySrv.Start())
+	var pCli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), proxySrv.Port())))
+	_ = t.AssertOk(WriteAllRawTcp(var pCli, b"SPLICE\n"))
+	_ = t.AssertOk(WriteAllRawTcp(var pCli, splicePayload.AsSlice()))
+	pCli.Close()
+
+	match spliceCopied.RecvTimeoutMs(5_000) {
+		.Ok(total) => t.Equal(total, splicePayload.Len())
+		_ => t.Fail("missing spliceCopied result")
+	}
+	match backendDone.RecvTimeoutMs(5_000) {
+		.Ok(ok) => t.Assert(ok, "backend SpliceTo payload mismatch")
+		_ => t.Fail("backend did not finish")
+	}
+	_ = backendTask.Join()
+	proxySrv.Shutdown()
+
+	// 5. Concurrent multi-session SharedBytes + WriteVectoredHeadShared fan-out under --race.
+	let proto = LengthFieldProtocol(4, false, 16_384)
+	let sessions = Mutex[List[Session]].New(List[Session].New())
+	let joined = box atomic.I64.New(0)
+	var fanSrv = QuickServer[List[U8]].New(proto, MessageProcessor[List[U8]]{
+		process: (_s, _m) => {}
+		onStateEvent: (s, ev) => match ev {
+			.NewSession => {
+				sessions.With { xs => (*xs).Push(s) }
+				_ = (*joined).FetchAdd(1)
+			}
+			_ => {}
+		}
+	})
+	_ = t.AssertOk(fanSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(fanSrv.Start())
+	let fanAddr = "127.0.0.1:" + fanSrv.Port().ToString()
+
+	let nPeers: I64 = 16
+	let nRounds: I64 = 10
+	let gotPerClient = box atomic.I64.New(0)
+	let clients = List[QuickClient[List[U8]]].New()
+	var ci: I64 = 0
+	for ci < nPeers {
+		var c = QuickClient[List[U8]].New(proto, MessageProcessor[List[U8]].FromHandler { _s, msg =>
+			if msg.Len() == 1024 {
+				_ = (*gotPerClient).FetchAdd(1)
+			}
+		})
+		_ = t.AssertOk(c.Connect(fanAddr))
+		clients.Push(c)
+		ci += 1
+	}
+	var w = 0
+	for (*joined).Load() < nPeers && w < 200 {
+		time.SleepMillis(10)
+		w += 1
+	}
+	t.Equal((*joined).Load(), nPeers)
+
+	var bodyRaw = MakeDeterministicPattern(1024, 41u8)
+	let sharedBody = SharedBytes.FromOwned(var bodyRaw)
+	let snapSess = sessions.Get()
+	let fanWg = sync.WaitGroup.New()
+	var r: I64 = 0
+	for r < nRounds {
+		fanWg.Add(1)
+		_ = spawn {
+			var si: I64 = 0
+			for si < snapSess.Len() {
+				var hdr = List[U8].WithCapacity(4)
+				hdr.Push(0u8)
+				hdr.Push(0u8)
+				hdr.Push(4u8)
+				hdr.Push(0u8)
+				_ = snapSess[si].WriteVectoredHeadShared(var hdr, sharedBody)
+				si += 1
+			}
+			fanWg.Done()
+		}
+		r += 1
+	}
+	fanWg.Wait()
+
+	w = 0
+	for (*gotPerClient).Load() < nPeers * nRounds && w < 300 {
+		time.SleepMillis(10)
+		w += 1
+	}
+	t.Equal((*gotPerClient).Load(), nPeers * nRounds)
+
+	ci = 0
+	for ci < clients.Len() {
+		var c = clients[ci]
+		c.Close()
+		ci += 1
+	}
+	fanSrv.Shutdown()
+}
+
+// Verifies UDP anti-garbage-flood rollback (spoofed malformed datagrams cannot fill maxSessions)
+// and 16-coroutine concurrent TCP + UDP + SwitchableProtocol --race stress.
+@Test
+fun TestUdpAntiFloodRollbackAnd16CoroutineMixedRaceStress(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 4096)
+
+	// Part 1: 20 distinct UDP peers send garbage/oversized frames against maxSessions = 4.
+	// Session table MUST stay at 0 and 4 legitimate peers MUST still succeed!
+	let udpConnects = box atomic.I64.New(0)
+	let udpErrors = box atomic.I64.New(0)
+	let udpOpts = UdpOptions{
+		maxSessions: 4
+		workerCount: 4
+		workerQueueCap: 128
+		recvTimeoutMs: 40
+	}
+	var udpSrv = UdpServer[List[U8]]
+		.New("127.0.0.1:0", proto, udpOpts)
+		.OnConnect { _s =>
+			_ = (*udpConnects).FetchAdd(1)
+		}
+		.OnMessage { s, msg =>
+			let reply = EncodeUdpFrame(proto, String.FromBytes(msg.AsSlice()))
+			_ = s.Send(reply.AsSlice())
+		}
+		.OnError { _s, _e =>
+			_ = (*udpErrors).FetchAdd(1)
+		}
+	_ = t.AssertOk(udpSrv.Start())
+	let udpAddr = "127.0.0.1:" + udpSrv.BoundPort().ToString()
+
+	var fi: I64 = 0
+	for fi < 20 {
+		var junk = t.AssertOk(UdpClient[List[U8]].Dial(udpAddr, proto, 500))
+		// Send invalid 4-byte length header declaring 99999 bytes (exceeds maxFrameBytes 4096).
+		let bad: Array[U8, 4] = [0x00u8, 0x01u8, 0x86u8, 0x9Fu8]
+		_ = t.AssertOk(junk.Send(bad.AsSlice()))
+		junk.Close()
+		fi += 1
+	}
+	var waitErr: I64 = 0
+	for (*udpErrors).Load() < 20 && waitErr < 100 {
+		time.SleepMillis(10)
+		waitErr += 1
+	}
+	t.Equal(udpSrv.ActiveSessions(), 0)
+	t.Equal((*udpConnects).Load(), 0)
+
+	// Now 4 legitimate peers connect and echo cleanly.
+	var li: I64 = 0
+	for li < 4 {
+		var legit = t.AssertOk(UdpClient[List[U8]].Dial(udpAddr, proto, 1_500))
+		let w = EncodeUdpFrame(proto, "legit-" + li.ToString())
+		_ = t.AssertOk(legit.Send(w.AsSlice()))
+		let got = t.AssertOk(legit.Recv())
+		t.Equal(String.FromBytes(got.AsSlice()), "legit-" + li.ToString())
+		legit.Close()
+		li += 1
+	}
+	t.Equal((*udpConnects).Load(), 4)
+	t.Equal(udpSrv.ActiveSessions(), 4)
+	udpSrv.Stop()
+	t.Equal(udpSrv.ActiveSessions(), 0)
+
+	// Part 2: 16-coroutine concurrent TCP + SwitchableProtocol + Sharded UDP --race stress.
+	let httpProto = HttpUpgradeHeadProtocol(2048)
+	let wsProto = PostUpgradeBinaryProtocol(4096)
+	let swMap = Mutex[Map[I64, SwitchableProtocol[HttpWsMsg]]].New(Map[I64, SwitchableProtocol[HttpWsMsg]].New())
+	let tcpFrames = box atomic.I64.New(0)
+	let resp101 = BuildHttp101Response()
+
+	var tcpSrv = QuickServer[HttpWsMsg].New(httpProto, MessageProcessor[HttpWsMsg]{
+		process: (s, msg) => match msg {
+			.HttpUpgrade(_) => {
+				_ = s.WriteFlush(resp101.Bytes())
+				match swMap.With(m => (*m).Get(s.Id())) {
+					.Some(sw) => sw.Switch(wsProto)
+					.None => {}
+				}
+			}
+			.WsFrame(f) => {
+				_ = (*tcpFrames).FetchAdd(1)
+				var echo = EncodeFrame(proto, f.AsSlice())
+				_ = s.WriteOwned(var echo)
+			}
+		}
+		onStateEvent: (s, ev) => match ev {
+			.SessionClosed => {
+				swMap.With { m =>
+					_ = (*m).Delete(s.Id())
+				}
+			}
+			_ => {}
+		}
+	}).WithProtocolFactory { s =>
+		let sw = SwitchableProtocol[HttpWsMsg].New(httpProto)
+		swMap.With { m => (*m).Set(s.Id(), sw) }
+		sw.AsProtocol()
+	}
+	_ = t.AssertOk(tcpSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(tcpSrv.Start())
+	let tcpAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), tcpSrv.Port())
+
+	var stressUdp = UdpServer[List[U8]].New("127.0.0.1:0", proto, UdpOptions{
+		maxSessions: 64
+		workerCount: 4
+		workerQueueCap: 512
+		recvTimeoutMs: 40
+	}).OnMessage { s, msg =>
+		let reply = EncodeUdpFrame(proto, String.FromBytes(msg.AsSlice()))
+		_ = s.Send(reply.AsSlice())
+	}
+	_ = t.AssertOk(stressUdp.Start())
+	let stressUdpAddr = "127.0.0.1:" + stressUdp.BoundPort().ToString()
+
+	let wg = sync.WaitGroup.New()
+	let tcpOk = box atomic.I64.New(0)
+	let udpOk = box atomic.I64.New(0)
+
+	// 8 concurrent TCP SwitchableProtocol upgrade+pipelined coroutines + 8 concurrent UDP coroutines = 16!
+	var id: I64 = 0
+	for id < 8 {
+		let wid = id
+		wg.Add(1)
+		_ = spawn {
+			if let .Ok(c0) = net.TcpStream.Connect(tcpAddr) {
+				var c = c0
+				let req = List[U8].New()
+				req.AppendSlice(BuildHttpUpgradeRequest().Bytes())
+				var j: I64 = 0
+				for j < 10 {
+					let payload = "tcp-" + wid.ToString() + "-" + j.ToString()
+					req.AppendSlice(EncodeFrame(proto, payload.Bytes()).AsSlice())
+					j += 1
+				}
+				_ = WriteAllRawTcp(var c, req.AsSlice())
+				if let .Ok(_) = ReadExactTcp(var c, resp101.Len()) {
+					var k: I64 = 0
+					for k < 10 {
+						let expected = EncodeFrame(proto, ("tcp-" + wid.ToString() + "-" + k.ToString()).Bytes())
+						if let .Ok(got) = ReadExactTcp(var c, expected.Len()) {
+							if got.Len() == expected.Len() {
+								_ = (*tcpOk).FetchAdd(1)
+							}
+						}
+						k += 1
+					}
+				}
+				c.Close()
+			}
+			wg.Done()
+		}
+
+		wg.Add(1)
+		_ = spawn {
+			if let .Ok(u0) = UdpClient[List[U8]].Dial(stressUdpAddr, proto, 2_000) {
+				var u = u0
+				var j: I64 = 0
+				for j < 10 {
+					let msg = "udp-" + wid.ToString() + "-" + j.ToString()
+					let wire = EncodeUdpFrame(proto, msg)
+					_ = u.Send(wire.AsSlice())
+					if let .Ok(reply) = u.Recv() {
+						if String.FromBytes(reply.AsSlice()) == msg {
+							_ = (*udpOk).FetchAdd(1)
+						}
+					}
+					j += 1
+				}
+				u.Close()
+			}
+			wg.Done()
+		}
+		id += 1
+	}
+	wg.Wait()
+	tcpSrv.Shutdown()
+	stressUdp.Stop()
+
+	t.Equal((*tcpOk).Load(), 80)
+	t.Equal((*tcpFrames).Load(), 80)
+	t.Equal((*udpOk).Load(), 80)
+	t.Equal(stressUdp.ActiveSessions(), 0)
+}

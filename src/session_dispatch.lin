@@ -1,0 +1,253 @@
+//! Session event dispatch, hijack attachment guards, and decoded message delivery loops.
+
+import std.time
+
+/// Dispatches `ev` to all plugins followed by `processor.onStateEvent` (never holding locks).
+pub fun DispatchStateEvent[T](
+	session: Session,
+	ev: StateEvent,
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T],
+) {
+	var i: I64 = 0
+	for i < plugins.Len() {
+		let cb = plugins[i].onStateEvent
+		cb(session, ev)
+		i += 1
+	}
+	let pcb = processor.onStateEvent
+	pcb(session, ev)
+}
+
+fun TakeUnreadBytes(var rb: ReadBuffer) -> List[U8] {
+	let rem = rb.ReadableLen()
+	let out = List[U8].WithCapacity(rem)
+	if rem > 0 {
+		out.AppendSlice(rb.ReadableSlice())
+	}
+	rb.Clear()
+	out
+}
+
+fun AttachHijackSession(st: ^SessionState) -> Bool {
+	(*st).hijackMu.With { slot =>
+		if (*slot).terminated || (*st).closed.Load() {
+			false
+		} else {
+			(*slot).attached = true
+			true
+		}
+	}
+}
+
+fun AttachDirectHijackSession(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBuffer) -> Bool {
+	(*st).hijackMu.With { slot =>
+		if (*slot).terminated || (*st).closed.Load() {
+			false
+		} else {
+			(*slot).attached = true
+			(*slot).transport = .Some(tr)
+			(*slot).readBufPtr = .Some(readBuf)
+			true
+		}
+	}
+}
+
+fun EnterHijackCallback(st: ^SessionState, tr: HijackTransport, readBuf: ^ReadBuffer) -> Bool {
+	(*st).hijackMu.With { slot =>
+		if (*slot).claimed || (*slot).terminated || (*st).closed.Load() {
+			false
+		} else {
+			(*slot).inCallback = true
+			(*slot).transport = .Some(tr)
+			(*slot).readBufPtr = .Some(readBuf)
+			true
+		}
+	}
+}
+
+fun LeaveHijackCallback(st: ^SessionState) -> Bool {
+	(*st).hijackMu.With { slot =>
+		(*slot).inCallback = false
+		(*slot).transport = .None
+		(*slot).readBufPtr = .None
+		(*slot).claimed
+	}
+}
+
+fun TryMarkHijackTerminated(st: ^SessionState) -> Bool {
+	(*st).hijackMu.With { slot =>
+		if (*slot).claimed {
+			false
+		} else {
+			(*slot).terminated = true
+			true
+		}
+	}
+}
+
+fun WaitIfPaused(session: Session) -> Bool {
+	let st = session.state
+	for (*st).paused.Load() && !(*st).closed.Load() && !(*st).closing.Load() && !(*st).hijacked.Load() {
+		_ = (*st).pauseWake.RecvTimeoutMs(200)
+	}
+	!(*st).closed.Load() && !(*st).closing.Load() && !(*st).hijacked.Load()
+}
+
+fun DeliverDecodedMessages[T](
+	session: Session,
+	readBuf: ^ReadBuffer,
+	tr: HijackTransport,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T],
+) -> Bool {
+	let st = session.state
+	let decFn = protocol.decode
+	let procFn = processor.process
+	for true {
+		if (*st).paused.Load() {
+			return true
+		}
+		if (*st).closed.Load() || (*st).hijacked.Load() {
+			return false
+		}
+		match decFn(var *readBuf) {
+			.Ok(optMsg) => match optMsg {
+				.Some(msg) => {
+					RecordCounterMessagesIn((*st).counters, (*st).counterShard, 1)
+					if !EnterHijackCallback(st, tr, readBuf) {
+						return false
+					}
+					var allow = true
+					var pi: I64 = 0
+					for pi < plugins.Len() {
+						let pre = plugins[pi].preProcess
+						if !pre(session, msg) {
+							allow = false
+							break
+						}
+						if (*st).hijacked.Load() {
+							allow = false
+							break
+						}
+						pi += 1
+					}
+					if allow && !(*st).hijacked.Load() {
+						procFn(session, msg)
+					}
+					let wasHijacked = LeaveHijackCallback(st)
+					if wasHijacked || (*st).closed.Load() {
+						return false
+					}
+				}
+				.None => return true
+			}
+			.Err(err) => {
+				match (*st).counters {
+					.Some(c) => {
+						_ = (*c).decodeErrors.FetchAdd(1)
+						_ = (*c).totalErrors.FetchAdd(1)
+					}
+					.None => {}
+				}
+				if TryMarkHijackTerminated(st) {
+					DispatchStateEvent(session, .DecodeError(err), plugins, processor)
+					session.Close(true)
+				}
+				return false
+			}
+		}
+	}
+	true
+}
+
+fun FlushBatchedMessagesIn(st: ^SessionState, count: I64) {
+	if count > 0 {
+		RecordCounterMessagesIn((*st).counters, (*st).counterShard, count)
+	}
+}
+
+/// Zero-mutex per-message decode/dispatch loop used by fiber-local direct-write sessions.
+///
+/// Eliminates the two `hijackMu` acquisitions per decoded frame and batches `messagesIn`
+/// atomic counter updates once per read burst while preserving full `Hijack()`, `PauseRead()`,
+/// `Plugin[T]`, and `DecodeError` semantics.
+fun DeliverDecodedMessagesDirect[T](
+	session: Session,
+	readBuf: ^ReadBuffer,
+	protocol: Protocol[T],
+	plugins: List[Plugin[T]],
+	processor: MessageProcessor[T],
+) -> Bool {
+	let st = session.state
+	let decFn = protocol.decode
+	let procFn = processor.process
+	let hasPlugins = plugins.Len() > 0
+	var localMsgsIn: I64 = 0
+	for true {
+		if (*st).paused.Load() {
+			FlushBatchedMessagesIn(st, localMsgsIn)
+			return true
+		}
+		if (*st).closed.Load() || (*st).closing.Load() || (*st).hijacked.Load() {
+			FlushBatchedMessagesIn(st, localMsgsIn)
+			return false
+		}
+		match decFn(var *readBuf) {
+			.Ok(optMsg) => match optMsg {
+				.Some(msg) => {
+					localMsgsIn += 1
+					(*st).callbackActive.Store(true)
+					var allow = true
+					if hasPlugins {
+						var pi: I64 = 0
+						for pi < plugins.Len() {
+							let pre = plugins[pi].preProcess
+							if !pre(session, msg) {
+								allow = false
+								break
+							}
+							if (*st).hijacked.Load() {
+								allow = false
+								break
+							}
+							pi += 1
+						}
+					}
+					if allow && !(*st).hijacked.Load() {
+						procFn(session, msg)
+					}
+					(*st).callbackActive.Store(false)
+					if (*st).hijacked.Load() || (*st).closed.Load() || (*st).closing.Load() {
+						FlushBatchedMessagesIn(st, localMsgsIn)
+						return false
+					}
+				}
+				.None => {
+					FlushBatchedMessagesIn(st, localMsgsIn)
+					return true
+				}
+			}
+			.Err(err) => {
+				FlushBatchedMessagesIn(st, localMsgsIn)
+				match (*st).counters {
+					.Some(c) => {
+						_ = (*c).decodeErrors.FetchAdd(1)
+						_ = (*c).totalErrors.FetchAdd(1)
+					}
+					.None => {}
+				}
+				if TryMarkHijackTerminated(st) {
+					(*st).callbackActive.Store(true)
+					DispatchStateEvent(session, .DecodeError(err), plugins, processor)
+					(*st).callbackActive.Store(false)
+					session.Close(true)
+				}
+				return false
+			}
+		}
+	}
+	FlushBatchedMessagesIn(st, localMsgsIn)
+	true
+}

@@ -1,0 +1,355 @@
+//! `Session` constructor, hijack handoff, and async write/vectored/sendfile/flush methods.
+
+import core.atomic
+import std.net
+import std.time
+
+def Session {
+	/// Creates a new boxed session state handle (attachments map is allocated lazily).
+	pub fun New(
+		id: I64,
+		remoteAddr: String,
+		isTls: Bool,
+		opts: ServerOptions,
+		tcp: ?net.TcpStream,
+		counters: ?^MonitorCounters,
+	) -> Session {
+		let trackReadIdle = opts.readIdleMs > 0
+		let trackWriteIdle = opts.writeIdleMs > 0
+		let now = if trackReadIdle || trackWriteIdle {
+			NowMs()
+		} else {
+			0
+		}
+		let wb = WriteBuffer.New(opts.writeQueueCap, opts.writeBatchMaxBytes, opts.backpressure)
+		let nullRaw: atomic.Ptr[U8] = atomic.Ptr.Null()
+		let shard: ?^CounterShard = match counters {
+			.Some(c) => (*c).ShardFor(id)
+			.None => .None
+		}
+		let st = box SessionState{
+			id: id
+			remoteAddr: remoteAddr
+			isTls: isTls
+			directWrite: opts.directWrite
+			trackReadIdle: trackReadIdle
+			trackWriteIdle: trackWriteIdle
+			useCoarseReadClock: opts.readIdleMs >= 500
+			useCoarseWriteClock: opts.writeIdleMs >= 500
+			closed: atomic.Bool.New(false)
+			closing: atomic.Bool.New(false)
+			hijacked: atomic.Bool.New(false)
+			paused: atomic.Bool.New(false)
+			pauseWake: Channel[Bool].New(1)
+			lastReadMs: atomic.I64.New(now)
+			lastWriteMs: atomic.I64.New(now)
+			readIdleFired: atomic.Bool.New(false)
+			writeIdleFired: atomic.Bool.New(false)
+			coarseNowMs: .None
+			wb: wb
+			tcp: tcp
+			attachments: Mutex[?Map[String, String]].New(.None)
+			userData: atomic.I64.New(0)
+			rawAttachment: nullRaw
+			hasAsyncWrites: atomic.Bool.New(false)
+			callbackActive: atomic.Bool.New(false)
+			directReady: atomic.Bool.New(false)
+			directOut: .None
+			readBufRef: .None
+			counters: counters
+			counterShard: shard
+			hijackMu: Mutex[HijackSlot].New(HijackSlot{
+				attached: false
+				inCallback: false
+				transport: .None
+				readBufPtr: .None
+				claimed: false
+				handedOff: false
+				terminated: false
+				handoffCh: .None
+			})
+		}
+		Session{ state: st }
+	}
+
+	/// Attaches the server's coarse idle-scanner clock (used only when idle threshold >= 500ms).
+	fun AttachCoarseClock(self, clock: ^atomic.I64) {
+		(*self.state).coarseNowMs = .Some(clock)
+	}
+
+	/// Returns the unique numeric identifier of this session.
+	@NoGC
+	pub fun Id(self) -> I64 {
+		(*self.state).id
+	}
+
+	/// Returns the remote peer address string (e.g. `"127.0.0.1:54321"`).
+	pub fun RemoteAddr(self) -> String {
+		(*self.state).remoteAddr
+	}
+
+	/// Returns `true` if this session runs over TLS 1.3 or a custom encrypted transport.
+	@NoGC
+	pub fun IsTls(self) -> Bool {
+		(*self.state).isTls
+	}
+
+	/// Returns `true` once the session has closed or begun closing.
+	@NoGC
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).closed.Load() || (*self.state).closing.Load()
+	}
+
+	/// Returns `true` once ownership of this session's underlying connection has been hijacked.
+	@NoGC
+	pub fun IsHijacked(self) -> Bool {
+		(*self.state).hijacked.Load()
+	}
+
+	/// Transfers ownership of the underlying transport and any buffered unread bytes to the caller.
+	///
+	/// Stops decoding/dispatching new frames, gracefully drains already-queued `WriteBuffer`
+	/// items, exits the session I/O loop without closing the underlying connection, and returns
+	/// `HijackedConn`. Safe to invoke either inside `MessageProcessor` callbacks or from an
+	/// external coroutine. Returns `.Err(.Closed)` on double-hijack or hijack-after-close.
+	pub fun Hijack(var self) -> HijackedConn ! SocketError {
+		let st = self.state
+		let claim: struct(?struct(HijackTransport, List[U8]), ?Channel[HijackedConn ! SocketError]) ! SocketError = (*st).hijackMu.With { slot =>
+			if (*slot).claimed {
+				return .Err(SocketError.New(.Closed, "session already hijacked"))
+			}
+			if (*slot).terminated || (*st).closed.Load() || (*st).closing.Load() {
+				return .Err(SocketError.New(.Closed, "session is closed"))
+			}
+			if !(*slot).attached {
+				return .Err(SocketError.New(.Closed, "session is not attached to a running transport"))
+			}
+			(*slot).claimed = true
+			(*st).hijacked.Store(true)
+			if (*slot).inCallback || ((*st).directWrite && (*st).callbackActive.Load()) {
+				match (*slot).transport {
+					.Some(tr) => {
+						let tail = match (*slot).readBufPtr {
+							.Some(rb) => TakeUnreadBytes(var *rb)
+							.None => List[U8].New()
+						}
+						(*slot).handedOff = true
+						(*slot).transport = .None
+						(*slot).readBufPtr = .None
+						return .Ok(.(.Some(.(tr, tail)), .None))
+					}
+					.None => {}
+				}
+			}
+			let ch = Channel[HijackedConn ! SocketError].New(1)
+			(*slot).handoffCh = .Some(ch)
+			.Ok(.(.None, .Some(ch)))
+		}
+		match claim {
+			.Err(e) => .Err(e)
+			.Ok(outcome) => {
+				let .(immediateOpt, chOpt) = outcome
+				match immediateOpt {
+					.Some(pair) => {
+						let .(tr, tail) = pair
+						FinalizeHijackInCallback(st, tr, tail)
+					}
+					.None => {
+						(*st).wb.CloseQueue()
+						_ = (*st).pauseWake.TrySend(true)
+						match chOpt {
+							.Some(ch) => match <-ch {
+								.Some(res) => res
+								.None => .Err(SocketError.New(.Closed, "hijack handoff channel closed"))
+							}
+							.None => .Err(SocketError.New(.Closed, "hijack handoff channel unavailable"))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Returns the monotonic millisecond timestamp of the last inbound read.
+	@NoGC
+	pub fun LastReadMs(self) -> I64 {
+		(*self.state).lastReadMs.Load()
+	}
+
+	/// Returns the monotonic millisecond timestamp of the last outbound write.
+	@NoGC
+	pub fun LastWriteMs(self) -> I64 {
+		(*self.state).lastWriteMs.Load()
+	}
+
+	/// Returns `true` if inbound reading is currently paused.
+	@NoGC
+	pub fun IsReadPaused(self) -> Bool {
+		(*self.state).paused.Load()
+	}
+
+	fun HandleWriteResult(self, res: Unit ! SocketError) -> Unit ! SocketError {
+		match res {
+			.Ok(_) => {
+				let st = self.state
+				if (*st).directWrite {
+					(*st).hasAsyncWrites.Store(true)
+				}
+				TouchWriteTimestamp(st)
+				RecordCounterMessagesOut((*st).counters, (*st).counterShard, 1)
+				.Ok(.())
+			}
+			.Err(e) => {
+				if e.kind == .Backpressure {
+					match (*self.state).counters {
+						.Some(c) => {
+							_ = (*c).droppedWrites.FetchAdd(1)
+						}
+						.None => {}
+					}
+					if (*self.state).wb.IsImmediateClosed() {
+						self.Close(true)
+					}
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Copies and enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
+	pub fun Write(self, data: Slice[U8]) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.Enqueue(data, false))
+	}
+
+	/// Copies and enqueues raw frame bytes and marks the batch for immediate flushing.
+	pub fun WriteFlush(self, data: Slice[U8]) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.Enqueue(data, true))
+	}
+
+	/// Takes ownership of `buf` and enqueues it with zero payload copying.
+	pub fun WriteOwned(self, var buf: List[U8]) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.EnqueueOwned(var buf, false))
+	}
+
+	/// Enqueues an immutable `SharedBytes` payload with zero copying and zero payload allocation.
+	pub fun WriteShared(self, shared: SharedBytes) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.EnqueueShared(shared, false))
+	}
+
+	/// Enqueues multiple byte slices as a single atomic vectored write and returns total bytes enqueued.
+	///
+	/// Plain TCP sessions submit the slices directly via `std.net.TcpStream.WriteAllVectored` (`writev`);
+	/// TLS and `CustomTransport` sessions fall back cleanly without concatenating slices.
+	pub fun WriteVectored(self, bufs: Slice[Slice[U8]]) -> I64 ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		match (*self.state).wb.EnqueueVectored(bufs, true) {
+			.Ok(n) => {
+				try self.HandleWriteResult(.Ok(.()))
+				.Ok(n)
+			}
+			.Err(e) => {
+				_ = self.HandleWriteResult(.Err(e))
+				.Err(e)
+			}
+		}
+	}
+
+	/// Enqueues all slices in `bufs` as an atomic vectored write guaranteed to transmit every byte.
+	///
+	/// Plain TCP sessions submit the slices directly via `std.net.TcpStream.WriteAllVectored`;
+	/// TLS and `CustomTransport` sessions fall back cleanly per slice.
+	pub fun WriteAllVectored(self, bufs: Slice[Slice[U8]]) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		match (*self.state).wb.EnqueueVectored(bufs, true) {
+			.Ok(_) => self.HandleWriteResult(.Ok(.()))
+			.Err(e) => self.HandleWriteResult(.Err(e))
+		}
+	}
+
+	/// Takes ownership of `segments` and enqueues a zero-copy vectored write (zero payload copies).
+	pub fun WriteVectoredSegments(self, var segments: List[WriteSegment]) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.EnqueueVectoredSegments(var segments, true))
+	}
+
+	/// Takes ownership of `head` and `body` and writes them via zero-copy vectored I/O (`writev` on TCP)
+	/// without concatenating the two buffers into one heap allocation.
+	pub fun WriteVectoredPair(self, var head: List[U8], var body: List[U8]) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.EnqueueVectoredPair(var head, var body, true))
+	}
+
+	/// Pairs an owned `head` buffer with an immutable `SharedBytes` `body` for zero-copy vectored I/O.
+	pub fun WriteVectoredHeadShared(self, var head: List[U8], body: SharedBytes) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.EnqueueVectoredHeadShared(var head, body, true))
+	}
+
+	/// Enqueues a kernel zero-copy `sendfile` (`TcpStream.SendFile` on plain TCP, chunked `std.fs.File`
+	/// fallback on TLS / `CustomTransport`) in strict FIFO order after any previously queued writes.
+	pub fun SendFile(self, path: String, offset: I64, count: I64) -> Unit ! SocketError {
+		if (*self.state).closed.Load() || (*self.state).closing.Load() || (*self.state).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		self.HandleWriteResult((*self.state).wb.EnqueueSendFile(path, offset, count))
+	}
+
+	/// Waits (zero polling) until all currently queued outbound writes have been flushed
+	/// to the underlying transport, or until `timeoutMs` expires.
+	pub fun Flush(self, timeoutMs: I64) -> Unit ! SocketError {
+		let st = self.state
+		if (*st).closed.Load() || (*st).hijacked.Load() {
+			return .Err(SocketError.New(.Closed, "session is closed"))
+		}
+		if (*st).directWrite && (*st).directReady.Load() && (*st).callbackActive.Load() {
+			if let .Some(d) = (*st).directOut {
+				try FlushDirectOut(st, d)
+				if (*st).hasAsyncWrites.Load() {
+					var tmpBatch = List[U8].New()
+					var tmpCarry: ?WriteItem = .None
+					if !DrainAsyncWritesOnDirect(st, d, var tmpBatch, var tmpCarry) {
+						return .Err(SocketError.New(.Io, "direct write drain failed during flush"))
+					}
+				}
+				return .Ok(.())
+			}
+		}
+		let ack = Channel[Bool].New(1)
+		try (*st).wb.EnqueueFlushAck(ack)
+		if (*st).directWrite {
+			(*st).hasAsyncWrites.Store(true)
+		}
+		let waitMs = if timeoutMs > 0 { timeoutMs } else { 5_000 }
+		match ack.RecvTimeoutMs(waitMs) {
+			.Ok(ok) => if ok {
+				.Ok(.())
+			} else {
+				.Err(SocketError.New(.Closed, "write flush aborted on session close or error"))
+			}
+			.Empty => .Err(SocketError.New(.Timeout, "session flush timed out"))
+			.Closed => .Err(SocketError.New(.Closed, "flush ack channel closed"))
+		}
+	}
+}
