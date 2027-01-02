@@ -172,6 +172,7 @@ struct WriteBufferState {
 	queue: Channel[WriteItem]
 	policy: BackpressurePolicy
 	batchMaxBytes: I64
+	emptyAcks: List[Channel[Bool]]
 	queueClosed: atomic.Bool
 	immediateClose: atomic.Bool
 	droppedWrites: atomic.I64
@@ -216,6 +217,7 @@ def WriteBuffer {
 			queue: Channel[WriteItem].New(cap)
 			policy: policy
 			batchMaxBytes: batchMax
+			emptyAcks: List[Channel[Bool]].New()
 			queueClosed: atomic.Bool.New(false)
 			immediateClose: atomic.Bool.New(false)
 			droppedWrites: atomic.I64.New(0)

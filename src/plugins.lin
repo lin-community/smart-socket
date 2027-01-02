@@ -2,6 +2,7 @@
 //! `HeartPlugin`, `MonitorPlugin`, and `RateLimiterPlugin`.
 
 import core.atomic
+import core.bits
 import std.time
 
 /// Lifecycle and message interception hooks stored in `List[Plugin[T]]` (zero `dyn` boxing).
@@ -54,15 +55,12 @@ def MonitorSnapshot: Eq {
 
 const MONITOR_SHARD_COUNT: I64 = 64
 
+@Align(64)
 struct CounterShard {
 	messagesIn: atomic.I64
 	messagesOut: atomic.I64
 	bytesIn: atomic.I64
 	bytesOut: atomic.I64
-	pad0: I64
-	pad1: I64
-	pad2: I64
-	pad3: I64
 }
 
 /// Lock-free atomic counter block backing `MonitorPlugin` with 64 cache-line-padded shards
@@ -78,6 +76,7 @@ pub struct MonitorCounters {
 	pub droppedWrites: atomic.I64
 	pub decodeErrors: atomic.I64
 	pub totalErrors: atomic.I64
+	activeShardMask: ?^atomic.U64 = .None
 	shards: List[^CounterShard] = List[^CounterShard].New()
 }
 
@@ -92,10 +91,6 @@ def MonitorCounters {
 				messagesOut: atomic.I64.New(0)
 				bytesIn: atomic.I64.New(0)
 				bytesOut: atomic.I64.New(0)
-				pad0: 0
-				pad1: 0
-				pad2: 0
-				pad3: 0
 			})
 			i += 1
 		}
@@ -110,72 +105,116 @@ def MonitorCounters {
 			droppedWrites: atomic.I64.New(0)
 			decodeErrors: atomic.I64.New(0)
 			totalErrors: atomic.I64.New(0)
+			activeShardMask: .Some(box atomic.U64.New(0u64))
 			shards: shards
 		}
 	}
 
+	@Cold
+	@NoGC
+	fun MarkShardActiveSlow(maskPtr: ^atomic.U64, bit: U64) {
+		for true {
+			let cur = (*maskPtr).Load()
+			if (cur & bit) != 0u64 {
+				return
+			}
+			if (*maskPtr).CompareExchange(cur, cur | bit) {
+				return
+			}
+		}
+	}
+
+	@Inline
+	@NoGC
+	fun MarkShardActive(self, idx: I64) {
+		match self.activeShardMask {
+			.Some(maskPtr) => {
+				let bit = 1u64 << (idx as U64)
+				if ((*maskPtr).Load() & bit) == 0u64 {
+					MonitorCounters.MarkShardActiveSlow(maskPtr, bit)
+				}
+			}
+			.None => {}
+		}
+	}
+
 	/// Returns the cache-line-isolated hot counter shard for `sessionId`, if sharding is enabled.
+	@Inline
 	@NoGC
 	fun ShardFor(self, sessionId: I64) -> ?^CounterShard {
 		if self.shards.Len() == MONITOR_SHARD_COUNT {
-			return .Some(self.shards[sessionId & MONITOR_SHARD_COUNT - 1])
+			let idx = sessionId & MONITOR_SHARD_COUNT - 1
+			self.MarkShardActive(idx)
+			return .Some(self.shards[idx])
 		}
 		.None
 	}
 
 	/// Adds `delta` to the sharded `messagesIn` counter for `sessionId`.
+	@Inline
 	@NoGC
 	fun AddMessagesIn(self, sessionId: I64, delta: I64) {
 		if delta == 0 {
 			return
 		}
 		if self.shards.Len() == MONITOR_SHARD_COUNT {
-			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).messagesIn.FetchAdd(delta)
+			let idx = sessionId & MONITOR_SHARD_COUNT - 1
+			self.MarkShardActive(idx)
+			_ = (*self.shards[idx]).messagesIn.FetchAdd(delta)
 		} else {
 			_ = self.messagesIn.FetchAdd(delta)
 		}
 	}
 
 	/// Adds `delta` to the sharded `messagesOut` counter for `sessionId`.
+	@Inline
 	@NoGC
 	fun AddMessagesOut(self, sessionId: I64, delta: I64) {
 		if delta == 0 {
 			return
 		}
 		if self.shards.Len() == MONITOR_SHARD_COUNT {
-			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).messagesOut.FetchAdd(delta)
+			let idx = sessionId & MONITOR_SHARD_COUNT - 1
+			self.MarkShardActive(idx)
+			_ = (*self.shards[idx]).messagesOut.FetchAdd(delta)
 		} else {
 			_ = self.messagesOut.FetchAdd(delta)
 		}
 	}
 
 	/// Adds `delta` to the sharded `bytesIn` counter for `sessionId`.
+	@Inline
 	@NoGC
 	fun AddBytesIn(self, sessionId: I64, delta: I64) {
 		if delta == 0 {
 			return
 		}
 		if self.shards.Len() == MONITOR_SHARD_COUNT {
-			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).bytesIn.FetchAdd(delta)
+			let idx = sessionId & MONITOR_SHARD_COUNT - 1
+			self.MarkShardActive(idx)
+			_ = (*self.shards[idx]).bytesIn.FetchAdd(delta)
 		} else {
 			_ = self.bytesIn.FetchAdd(delta)
 		}
 	}
 
 	/// Adds `delta` to the sharded `bytesOut` counter for `sessionId`.
+	@Inline
 	@NoGC
 	fun AddBytesOut(self, sessionId: I64, delta: I64) {
 		if delta == 0 {
 			return
 		}
 		if self.shards.Len() == MONITOR_SHARD_COUNT {
-			_ = (*self.shards[sessionId & MONITOR_SHARD_COUNT - 1]).bytesOut.FetchAdd(delta)
+			let idx = sessionId & MONITOR_SHARD_COUNT - 1
+			self.MarkShardActive(idx)
+			_ = (*self.shards[idx]).bytesOut.FetchAdd(delta)
 		} else {
 			_ = self.bytesOut.FetchAdd(delta)
 		}
 	}
 
-	/// Reads all counters atomically (summing across all 64 shards) with zero heap allocation (`0 B/op`, `0 allocs/op`).
+	/// Reads all counters atomically (summing across all active shards) with zero heap allocation (`0 B/op`, `0 allocs/op`).
 	@NoGC
 	pub fun Snapshot(self) -> MonitorSnapshot {
 		var msgsIn = self.messagesIn.Load()
@@ -183,14 +222,32 @@ def MonitorCounters {
 		var bIn = self.bytesIn.Load()
 		var bOut = self.bytesOut.Load()
 		let nShards = self.shards.Len()
-		var i: I64 = 0
-		for i < nShards {
-			let sh = self.shards[i]
-			msgsIn += (*sh).messagesIn.Load()
-			msgsOut += (*sh).messagesOut.Load()
-			bIn += (*sh).bytesIn.Load()
-			bOut += (*sh).bytesOut.Load()
-			i += 1
+		match self.activeShardMask {
+			.Some(maskPtr) => {
+				var mask = (*maskPtr).Load()
+				if mask != 0u64 && nShards == MONITOR_SHARD_COUNT {
+					for mask != 0u64 {
+						let idx = bits.TrailingZeros64(mask)
+						let sh = self.shards[idx]
+						msgsIn += (*sh).messagesIn.Load()
+						msgsOut += (*sh).messagesOut.Load()
+						bIn += (*sh).bytesIn.Load()
+						bOut += (*sh).bytesOut.Load()
+						mask = mask & mask - 1u64
+					}
+				}
+			}
+			.None => {
+				var i: I64 = 0
+				for i < nShards {
+					let sh = self.shards[i]
+					msgsIn += (*sh).messagesIn.Load()
+					msgsOut += (*sh).messagesOut.Load()
+					bIn += (*sh).bytesIn.Load()
+					bOut += (*sh).bytesOut.Load()
+					i += 1
+				}
+			}
 		}
 		MonitorSnapshot{
 			activeSessions: self.activeSessions.Load()

@@ -1,5 +1,17 @@
 //! Vectored, SendFile, flush-ack enqueue and auto-coalescing batch drain on `WriteBuffer`.
 
+@Cold
+fun PushAckLazy(var acksOpt: ?List[Channel[Bool]], ch: Channel[Bool]) {
+	match acksOpt {
+		.Some(xs) => xs.Push(ch)
+		.None => {
+			let xs = List[Channel[Bool]].WithCapacity(4)
+			xs.Push(ch)
+			acksOpt = .Some(xs)
+		}
+	}
+}
+
 def WriteBuffer {
 	/// Copies non-empty slices into owned segments and enqueues them as a single atomic vectored write.
 	///
@@ -172,17 +184,21 @@ def WriteBuffer {
 		if secondLen > 0 {
 			batchBuf.AppendSlice(second.payload.AsSlice())
 		}
-		let acks = List[Channel[Bool]].New()
+		var acksOpt: ?List[Channel[Bool]] = .None
 		match first.ack {
-			.Some(ch) => acks.Push(ch)
+			.Some(ch) => PushAckLazy(var acksOpt, ch)
 			.None => {}
 		}
 		match second.ack {
-			.Some(ch) => acks.Push(ch)
+			.Some(ch) => PushAckLazy(var acksOpt, ch)
 			.None => {}
 		}
 		var count: I64 = 2
 		if second.flush {
+			let acks = match acksOpt {
+				.Some(xs) => xs
+				.None => (*st).emptyAcks
+			}
 			return .Coalesced(count, acks)
 		}
 		for batchBuf.Len() < (*st).batchMaxBytes {
@@ -201,7 +217,7 @@ def WriteBuffer {
 						batchBuf.AppendSlice(next.payload.AsSlice())
 					}
 					match next.ack {
-						.Some(ch) => acks.Push(ch)
+						.Some(ch) => PushAckLazy(var acksOpt, ch)
 						.None => {}
 					}
 					count += 1
@@ -212,6 +228,10 @@ def WriteBuffer {
 				.Empty => break
 				.Closed => break
 			}
+		}
+		let acks = match acksOpt {
+			.Some(xs) => xs
+			.None => (*st).emptyAcks
 		}
 		.Coalesced(count, acks)
 	}

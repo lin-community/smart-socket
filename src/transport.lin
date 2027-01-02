@@ -26,6 +26,7 @@ pub struct CustomTransport {
 
 const SENDFILE_FALLBACK_CHUNK: I64 = 32_768
 
+@Cold
 fun MapIoError(err: io.IoError, fallbackKind: SocketErrorKind) -> SocketError {
 	match err.kind {
 		.TimedOut => SocketError.New(.Timeout, err.message)

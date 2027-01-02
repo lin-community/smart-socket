@@ -83,6 +83,7 @@ pub struct SocketError {
 
 def SocketError {
 	/// Creates a new `SocketError` with the specified `kind` and `message`.
+	@Cold
 	pub fun New(kind: SocketErrorKind, message: String) -> SocketError {
 		SocketError{ kind: kind; message: message }
 	}

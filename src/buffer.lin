@@ -340,22 +340,54 @@ def ReadBuffer {
 			return .None
 		}
 		let needle = simd.U8x16.Splat(b)
+		let zero = simd.U8x16.Splat(0u8)
 		var pos = absStart
 		if rem >= 16 {
 			let slice = self.buf.AsSlice()
 			let found = fixed (slice) {
-				// SAFETY: `slice` is pinned by `fixed`; subtraction-form guard `absEnd - pos >= 16`
-				// guarantees every 16-byte SIMD load lies strictly within `[absStart, absEnd) <= slice.Len()`.
+				// SAFETY: `slice` is pinned by `fixed`; subtraction-form guards keep every SIMD load within `[absStart, absEnd) <= slice.Len()`.
 				let base = unsafe slice.AsPtr()
 				var hit: I64 = -1
-				for absEnd - pos >= 16 {
-					// SAFETY: `slice` is pinned by `fixed` and `absEnd - pos >= 16` ensures `[pos, pos + 16)` is within `slice`.
-					let mask = (unsafe simd.U8x16.Load(base + pos)).EqMask(needle)
-					if mask != 0u32 {
-						hit = pos + bits.TrailingZeros32(mask)
+				for absEnd - pos >= 64 {
+					// SAFETY: `slice` is pinned by `fixed` and `absEnd - pos >= 64` ensures `[pos, pos + 64)` lies within `slice`.
+					let d0 = (unsafe simd.U8x16.Load(base + pos)).BitXor(needle)
+					// SAFETY: `absEnd - pos >= 64` guarantees `[pos + 16, pos + 32)` lies within `slice`.
+					let d1 = (unsafe simd.U8x16.Load(base + pos + 16)).BitXor(needle)
+					// SAFETY: `absEnd - pos >= 64` guarantees `[pos + 32, pos + 48)` lies within `slice`.
+					let d2 = (unsafe simd.U8x16.Load(base + pos + 32)).BitXor(needle)
+					// SAFETY: `absEnd - pos >= 64` guarantees `[pos + 48, pos + 64)` lies within `slice`.
+					let d3 = (unsafe simd.U8x16.Load(base + pos + 48)).BitXor(needle)
+					if d0.Min(d1).Min(d2.Min(d3)).EqMask(zero) != 0u32 {
+						let m0 = d0.EqMask(zero)
+						if m0 != 0u32 {
+							hit = pos + bits.TrailingZeros32(m0)
+						} else {
+							let m1 = d1.EqMask(zero)
+							if m1 != 0u32 {
+								hit = pos + 16 + bits.TrailingZeros32(m1)
+							} else {
+								let m2 = d2.EqMask(zero)
+								if m2 != 0u32 {
+									hit = pos + 32 + bits.TrailingZeros32(m2)
+								} else {
+									hit = pos + 48 + bits.TrailingZeros32(d3.EqMask(zero))
+								}
+							}
+						}
 						break
 					}
-					pos += 16
+					pos += 64
+				}
+				if hit < 0 {
+					for absEnd - pos >= 16 {
+						// SAFETY: `slice` is pinned by `fixed` and `absEnd - pos >= 16` ensures `[pos, pos + 16)` is within `slice`.
+						let mask = (unsafe simd.U8x16.Load(base + pos)).EqMask(needle)
+						if mask != 0u32 {
+							hit = pos + bits.TrailingZeros32(mask)
+							break
+						}
+						pos += 16
+					}
 				}
 				hit
 			}
