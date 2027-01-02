@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>smart-socket 0.2.11 · Lin 编程语言纯 Lin TCP/TLS/UDP 长连接引擎 (Lin Lang)</title>
+  <meta name="description" content="smart-socket 0.2.11（Lin Programming Language / Lin Lang）：零外部依赖纯 Lin TCP/TLS/UDP 高性能长连接引擎，支持 19.23 GB/s SIMD 扫描、2.14M RPS directWrite 直写、ByteTree 扁平基数树、FixedByteBuf 与分片有序 UDP 虚拟会话。">
+  <link rel="canonical" href="https://lin-community.github.io/smart-socket/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-socket/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/smart-socket/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-socket/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="smart-socket · Lin Programming Language">
+  <meta property="og:title" content="smart-socket 0.2.11 · 纯 Lin TCP/TLS/UDP 长连接引擎">
+  <meta property="og:description" content="零依赖纯 Lin M:N 协程传输核心：19.23 GB/s SIMD 扫描、463.5 MB/s 零拷贝 100 帧解码、1.92M-2.14M RPS directWrite 直写与分片有序 UDP 虚拟会话。">
+  <meta property="og:url" content="https://lin-community.github.io/smart-socket/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="smart-socket 0.2.11 · Lin Programming Language 纯 Lin 长连接引擎">
+  <meta name="twitter:description" content="零依赖纯 Lin TCP/TLS/UDP 高性能引擎：19.23 GB/s SIMD 扫描、directWrite 单协程直写、ByteTree 与分片 UDP。">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "smart-socket",
+    "alternateName": "smart-socket for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.2.11",
+    "codeRepository": "https://github.com/lin-community/smart-socket",
+    "url": "https://lin-community.github.io/smart-socket/zh/",
+    "description": "纯 Lin 极简高性能 TCP/TLS/UDP 长连接引擎：不可变 SharedBytes 零拷贝广播、SIMD ReadBuffer 扫描、零分配 PeekLengthField 解码、分片有序 UDP 虚拟会话、类型安全 SwitchableProtocol 动态协议升级与可插拔 CustomTransport。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">smart-socket</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#inspector">协议实验室</a>
+        <a href="#architecture">核心架构</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/netty-gnet-tokio/">竞品对比</a>
+        <a href="../guides/zero-copy-framing/">零拷贝指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="pill-btn" href="../" lang="en">EN</a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="pill-btn" href="https://github.com/lin-community/smart-socket" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开导航" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-pure"><span class="pulse-dot" aria-hidden="true"></span>v0.2.11 &middot; 100% 纯 Lin &middot; 0 外部依赖</span>
+            <span class="pill">Lin &gt;= 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1>极简高性能 TCP / TLS / UDP 长连接引擎</h1>
+          <p class="hero-lead">
+            基于 <strong>Lin 编程语言（Lin Programming Language）</strong> 原生 M:N 协程与内核事件轮询器（<code>kqueue</code>/<code>epoll</code>/<code>IOCP</code>）构建。
+            零 FFI、64B Min-SIMD 扫描、协程本地 <code>directWrite</code>、扁平 <code>ByteTree[V]</code> 基数树与分片有序 UDP 虚拟会话。
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="../guides/zero-copy-framing/">零拷贝拆包指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            <a class="btn btn-secondary" href="../vs/netty-gnet-tokio/">对比 Netty / gnet / Tokio</a>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi"><div class="kpi-val">19.23 GB/s</div><div class="kpi-lbl">SIMD 扫描 (0 B/op)</div></div>
+            <div class="kpi"><div class="kpi-val">2.14M RPS</div><div class="kpi-lbl">directWrite 流水线</div></div>
+            <div class="kpi"><div class="kpi-val">463.5 MB/s</div><div class="kpi-lbl">100 帧零拷贝解码</div></div>
+            <div class="kpi"><div class="kpi-val">618.9 MB/s</div><div class="kpi-lbl">500 会话零拷贝广播</div></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml 与 echo_server.lin (Lin 0.22.0)</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">复制</button>
+          </div>
+          <pre id="heroCode">// lin.toml
+// smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.11" }
+
+import smart_socket
+
+pub fun Main() {
+	let proto = smart_socket.LengthFieldProtocol(4, false, 65_536)
+	let monitor = smart_socket.MonitorPlugin[List[U8]].New()
+	let enc = proto.encode
+
+	let processor = smart_socket.MessageProcessor[List[U8]]{
+		process: (s, msg) => {
+			var out = List[U8].WithCapacity(msg.Len() + 4)
+			match enc(msg, var out) {
+				.Ok(_) => { _ = s.WriteOwned(var out) }
+				.Err(_) => { s.Close(true) }
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+
+	var server = smart_socket.QuickServer[List[U8]].New(proto, processor)
+		.WithMonitor(monitor)
+	_ = server.Listen("127.0.0.1", 8080u16)
+	_ = server.Serve()
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="inspector">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">交互式协议实验室</span>
+          <h2>帧协议、并发模型与传输层组合</h2>
+          <p>切换拆包协议、协程写路径与传输层适配器，实时查看线协议边界、<code>Lin 0.22.0</code> 实测吞吐与可直接复制的启动代码。</p>
+        </div>
+
+        <div class="inspector" id="protocolInspector">
+          <div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">1. 帧协议 / 拆包模式</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="proto" data-val="length">LengthField 长度头</button>
+                <button class="seg-btn" type="button" data-group="proto" data-val="delimiter">Delimiter (SIMD)</button>
+                <button class="seg-btn" type="button" data-group="proto" data-val="switchable">SwitchableProtocol</button>
+                <button class="seg-btn" type="button" data-group="proto" data-val="udp">UdpServer[T]</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">2. 并发与写路径</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="mode" data-val="direct">directWrite 单协程直写</button>
+                <button class="seg-btn" type="button" data-group="mode" data-val="async">全双工 WriteBatch</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">3. 传输层</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="transport" data-val="tcp">明文 TCP</button>
+                <button class="seg-btn" type="button" data-group="transport" data-val="tls">TLS 1.3 (std.tls)</button>
+                <button class="seg-btn" type="button" data-group="transport" data-val="custom">CustomTransport</button>
+              </div>
+            </div>
+            <div class="wire-bar" aria-label="线协议布局">
+              <div class="wire-seg wire-hdr" id="wireHdr">4B 长度头 (BE)</div>
+              <div class="wire-seg wire-body" id="wireBody">载荷字节 Slice[U8] (零拷贝)</div>
+              <div class="wire-seg wire-tail" id="wireTail">上限: maxFrameBytes</div>
+            </div>
+            <div class="stat-grid">
+              <div class="stat-box"><strong id="statBench">2.9 us · 463.5 MB/s</strong><span>实测拆包基线</span></div>
+              <div class="stat-box"><strong id="statAlloc">0 B/op · 0 allocs/op</strong><span>热路径堆分配</span></div>
+              <div class="stat-box"><strong id="statMode">1.92M–2.14M RPS</strong><span>写路径吞吐能力</span></div>
+              <div class="stat-box"><strong id="statTransport">明文 TCP</strong><span>I/O 循环模型</span></div>
+            </div>
+            <p id="inspectorNote" style="font-size:14px;color:var(--text);"></p>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span>生成的 Lin 配置片段</span>
+              <button class="copy-btn" type="button" data-copy-target="inspectorCode">复制</button>
+            </div>
+            <pre id="inspectorCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">核心架构</span>
+          <h2>驱动上层协议栈的六大零依赖原语</h2>
+          <p><code>smart-socket</code> 是 Lin 生态中 <code>smart-http</code>、<code>smart-mqtt</code>、<code>redis</code>、<code>mysql</code> 与 <code>postgres</code> 的共同传输底座，零外部依赖且通过 25/25 <code>// SAFETY:</code> 审计。</p>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3>64B Min-SIMD 与零拷贝解码</h3>
+            <p><code>ReadBuffer.FindByte</code> / <code>FindBytes</code> 采用 <code>core.simd.U8x16</code>（19.23 GB/s）；<code>PeekLengthField</code> 与 <code>DecodeLengthFramesZeroCopy</code> 2.9 us 完成 100 帧粘包零分配切片。</p>
+            <div class="tag-list"><span class="tag">ReadBuffer</span><span class="tag">PeekSlice</span><span class="tag">0 B/op</span></div>
+          </div>
+          <div class="card">
+            <h3>扁平 ByteTree[V] 与 FixedByteBuf</h3>
+            <p>双数组压缩基数树配 256 项 O(1) 根跳表与 ASCII 大小写折叠，较线协议 <code>Map[String, I64]</code> 快 4.1&times;&ndash;5.5&times;；搭配 <code>@NoGC</code> <code>FixedByteBuf</code> 零分配拼装帧头。</p>
+            <div class="tag-list"><span class="tag">MatchAsciiFold</span><span class="tag">MatchUntil</span><span class="tag">@NoGC</span></div>
+          </div>
+          <div class="card">
+            <h3>协程本地 directWrite 直写模式</h3>
+            <p>开启 <code>ServerOptions.directWrite = true</code> 后单连接单协程合并 <code>outBuf</code>，消除写队列 channel 跳转与全局会话锁，<code>c=64, p=16</code> 流水线吞吐达 1.92M&ndash;2.14M RPS（3.11&times;）。</p>
+            <div class="tag-list"><span class="tag">AppendOut</span><span class="tag">FlushOutVectored</span><span class="tag">SetUserData</span></div>
+          </div>
+          <div class="card">
+            <h3>不可变 SharedBytes 零拷贝广播</h3>
+            <p><code>WriteBatch.Single</code> 让大帧直接从 <code>Slice[U8]</code> 写出，<code>WriteBatch.Coalesced</code> 合并小帧；<code>SessionHub.BroadcastShared</code> 500 会话广播达 618.9 MB/s（0 B/op）。</p>
+            <div class="tag-list"><span class="tag">SharedBytes</span><span class="tag">WriteBatch</span><span class="tag">SessionHub</span></div>
+          </div>
+          <div class="card">
+            <h3>协议热升级与 CustomTransport</h3>
+            <p><code>SwitchableProtocol[T]</code> 零丢字节原地完成文本握手到二进制帧的协议切换；<code>WithTransportAdapter</code> 可无痛接入国密 TLCP 或 mTLS 加密流。</p>
+            <div class="tag-list"><span class="tag">SwitchableProtocol</span><span class="tag">CustomTransport</span><span class="tag">Hijack</span></div>
+          </div>
+          <div class="card">
+            <h3>分片有序 UDP 虚拟会话与插件</h3>
+            <p><code>UdpServer[T]</code> 零常驻协程映射 <code>UdpSession</code>，按 <code>Fnv1a64</code> 分片保序派发并内置 Fail-Closed 硬上限与 TTL 驱逐；内置 <code>@Align(64)</code> <code>MonitorPlugin</code>、<code>HeartPlugin</code> 与 <code>RateLimiterPlugin</code>。</p>
+            <div class="tag-list"><span class="tag">UdpServer[T]</span><span class="tag">MonitorPlugin</span><span class="tag">Fnv1a64</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">真实可复现数据</span>
+          <h2>性能基线（Lin 0.22.0，<code>--opt speed</code>）</h2>
+          <p>在 <code>aarch64-macos</code> 下通过 <code>lin bench --opt speed --time 100ms --samples 3 .</code> 实测（<code>smart-socket@0.2.11</code>，default / <code>--opt speed</code> / <code>--race</code> / <code>--ubsan</code> 四模式 <code>65/65</code> 全通过）。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准测试</th>
+                <th class="num">中位数</th>
+                <th class="num">波动</th>
+                <th class="num">吞吐</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchFindBytesSimd4K</code>（4 KiB <code>\r\n\r\n</code>）</td><td class="num accent">198.4 ns</td><td class="num">7.1%</td><td class="num accent">19.23 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchReadBufferCompact</code></td><td class="num accent">107.9 ns</td><td class="num">1.2%</td><td class="num accent">8.84 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFixedByteBufHttpHead</code></td><td class="num accent">56.5 ns</td><td class="num">0.4%</td><td class="num accent">708.5 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchHubBroadcastShared500</code>（500 会话）</td><td class="num accent">49.3 us</td><td class="num">4.1%</td><td class="num accent">618.9 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchLengthFieldZeroCopy1K</code>（100 粘包帧）</td><td class="num accent">2.9 us</td><td class="num">0.7%</td><td class="num accent">463.5 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchWriteBatchCoalesce100</code>（100 &times; 64B）</td><td class="num accent">16.6 us</td><td class="num">2.2%</td><td class="num accent">367.5 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchByteTreeHeaderFold32</code></td><td class="num accent">96.4 ns</td><td class="num">1.6%</td><td class="num accent">138.6 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchLengthFieldDecode1K</code>（分配版 100 帧）</td><td class="num">24.8 us</td><td class="num">1.6%</td><td class="num">53.8 MB/s</td><td class="num">6.3 KB</td><td class="num">203</td></tr>
+              <tr><td><code>BenchMonitorSnapshot</code></td><td class="num accent">18.6 ns</td><td class="num">0.3%</td><td class="num">&mdash;</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchEchoRoundTrip</code>（64B TCP 回环）</td><td class="num">32.9 us</td><td class="num">5.0%</td><td class="num">2.0 MB/s</td><td class="num">505 B</td><td class="num">9</td></tr>
+              <tr><td><code>BenchConcurrentEcho16</code>（16 并发 TCP）</td><td class="num">178.0 us</td><td class="num">1.5%</td><td class="num">5.8 MB/s</td><td class="num">2.5 KB</td><td class="num">52</td></tr>
+              <tr><td><code>BenchUdpEchoRoundTrip</code>（64B UDP 回环）</td><td class="num">22.0 us</td><td class="num">1.9%</td><td class="num">2.9 MB/s</td><td class="num">1.4 KB</td><td class="num">24</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <p><strong>62 秒并发压测与故障注入（<code>aarch64-macos</code>，Lin 0.22.0 <code>--opt speed</code>）：</strong>10 并发工作协程（8 路持久化 TCP + 2 路故障注入）在 62.02s 内验证 <code>608,748</code> 帧（<code>1.91 GiB</code>、<code>31.53 MB/s</code>、<code>p50=93 us</code>），完整拦截恢复 <code>3,122 / 3,122</code> 次故障（帧头/载荷半关闭、超长帧 DoS、非法 UTF-8），峰值 RSS 仅 <code>36.34 MiB</code>，关闭后活跃会话归零且 <code>0</code> 意外错误。（注：macOS 环境未执行 24h <code>x86_64-linux</code> 耐久压测。）</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">深入阅读</span>
+          <h2>架构对比与工程实战指南</h2>
+        </div>
+        <div class="grid-2">
+          <a class="card" href="../vs/netty-gnet-tokio/">
+            <h3>smart-socket 对比 Netty / gnet / Tokio &rarr;</h3>
+            <p>围绕运行时模型、纯 Lin 零 FFI 边界、SIMD 拆包、UDP 虚拟会话与已知限制的坦诚技术对比。</p>
+          </a>
+          <a class="card" href="../guides/zero-copy-framing/">
+            <h3>零拷贝拆包与 directWrite 实战指南 &rarr;</h3>
+            <p>涵盖 <code>ReadBuffer</code>、<code>DecodeLengthFramesZeroCopy</code>、<code>ByteTree[V]</code>、<code>FixedByteBuf</code> 与半关闭/超长帧防御模式。</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>smart-socket v0.2.11</h4>
+          <p>面向 Lin 编程语言的纯 Lin 高性能 TCP/TLS/UDP 长连接引擎，采用 Apache-2.0 许可证。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../">Overview (EN)</a></li>
+            <li><a href="./">概览 (中文)</a></li>
+            <li><a href="../vs/netty-gnet-tokio/">对比 Netty / gnet / Tokio</a></li>
+            <li><a href="../guides/zero-copy-framing/">零拷贝拆包指南</a></li>
+            <li><a href="../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>协议生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/smart-http/">smart-http</a></li>
+            <li><a href="https://lin-community.github.io/tls/">tls（纯 Lin TLS 1.3）</a></li>
+            <li><a href="https://github.com/lin-community/smart-socket" target="_blank" rel="noopener noreferrer">GitHub 仓库</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/">Grove 标准扩展套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/">Arbor Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/">Acorn CLI 工具集</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin 编程语言</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>面向 Lin 0.22.0 &middot; 零外部 CDN &middot; 本地自托管 Inter Variable</span>
+        <span>https://lin-community.github.io/smart-socket/zh/</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

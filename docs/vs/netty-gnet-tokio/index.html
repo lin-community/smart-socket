@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>smart-socket vs Netty vs gnet vs Tokio · Lin Programming Language Transport Comparison</title>
+  <meta name="description" content="Honest technical comparison of smart-socket 0.2.11 (Lin Programming Language) vs Java Netty, Go gnet, and Rust Tokio: M:N coroutines, directWrite, zero-FFI purity, SIMD framing, and known limitations.">
+  <link rel="canonical" href="https://lin-community.github.io/smart-socket/vs/netty-gnet-tokio/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-socket/vs/netty-gnet-tokio/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-socket/vs/netty-gnet-tokio/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="smart-socket · Lin Programming Language">
+  <meta property="og:title" content="smart-socket vs Netty vs gnet vs Tokio — Lin Lang Transport Engine">
+  <meta property="og:description" content="Compare smart-socket 0.2.11 for Lin Programming Language against Netty, gnet, and Tokio on runtime model, framing primitives, memory footprint, and TLS/UDP design.">
+  <meta property="og:url" content="https://lin-community.github.io/smart-socket/vs/netty-gnet-tokio/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="smart-socket vs Netty vs gnet vs Tokio · Lin Lang">
+  <meta name="twitter:description" content="Architectural comparison of smart-socket 0.2.11 (Lin Programming Language) with Netty, gnet, and Tokio.">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "smart-socket vs Netty vs gnet vs Tokio",
+    "description": "Architectural comparison of smart-socket 0.2.11 for the Lin Programming Language against Java Netty, Go gnet, and Rust Tokio.",
+    "url": "https://lin-community.github.io/smart-socket/vs/netty-gnet-tokio/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "smart-socket",
+      "softwareVersion": "0.2.11",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/smart-socket",
+      "url": "https://lin-community.github.io/smart-socket/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">smart-socket</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/zero-copy-framing/">Framing Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="crumb">
+          <a href="../../">smart-socket</a><span>/</span><span>Comparison</span>
+        </div>
+        <h1>smart-socket vs Netty vs gnet vs Tokio</h1>
+        <p class="subpage-lead">
+          <strong>smart-socket 0.2.11</strong> brings the minimalist layered philosophy of Java&apos;s original <code>smart-socket</code> to the
+          <strong>Lin Programming Language</strong>: zero external dependencies, native M:N coroutines, and opt-in fiber-local <code>directWrite</code>.
+          Below is an honest architectural comparison without fabricated cross-framework benchmark claims.
+        </p>
+
+        <h2>Architectural Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>smart-socket 0.2.11 (Lin)</th>
+                <th>Netty (Java)</th>
+                <th>gnet (Go)</th>
+                <th>Tokio (Rust)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Execution Model</strong></td>
+                <td>M:N coroutines on <code>kqueue</code>/<code>epoll</code>/<code>IOCP</code>; opt-in 1-fiber <code>directWrite</code> or 2-fiber full-duplex TCP</td>
+                <td>EventLoopGroup reactor threads + ChannelPipeline handlers</td>
+                <td>Multi-reactor event loop (bypassing Go&apos;s goroutine-per-conn)</td>
+                <td>Work-stealing async executor with stackless <code>Future</code> state machines</td>
+              </tr>
+              <tr>
+                <td><strong>Dependencies &amp; FFI</strong></td>
+                <td><strong>0 external deps</strong>, <code>[pure]</code> Lin, 0 FFI (25/25 <code>// SAFETY:</code> audited SIMD/pointer loops)</td>
+                <td>JVM runtime; optional JNI native epoll/kqueue/OpenSSL transports</td>
+                <td>Go runtime + syscall/x/sys bindings</td>
+                <td>Crate ecosystem (<code>mio</code>, <code>bytes</code>, <code>tokio-util</code>, etc.)</td>
+              </tr>
+              <tr>
+                <td><strong>Framing &amp; Lookup</strong></td>
+                <td>Built-in <code>ReadBuffer</code> (19.23 GB/s SIMD), <code>DecodeLengthFramesZeroCopy</code> (463.5 MB/s), flat <code>ByteTree[V]</code>, <code>FixedByteBuf</code></td>
+                <td><code>ByteBuf</code> pooled off-heap arenas + codec pipeline handlers</td>
+                <td>Raw ring/byte slice callbacks; protocol framing implemented per app</td>
+                <td><code>tokio_util::codec</code> + <code>bytes::BytesMut</code></td>
+              </tr>
+              <tr>
+                <td><strong>Protocol Upgrades</strong></td>
+                <td>Type-safe <code>SwitchableProtocol[T]</code> keeping sticky bytes in <code>ReadBuffer</code></td>
+                <td>Dynamic <code>ChannelPipeline.replace</code></td>
+                <td>Manual connection context state switching</td>
+                <td>Typed stream wrappers / enum state machines</td>
+              </tr>
+              <tr>
+                <td><strong>UDP Sessions</strong></td>
+                <td>Built-in <code>UdpServer[T]</code> with 0 idle coroutines/peer, Fail-Closed caps, TTL eviction, and <code>Fnv1a64</code> ordered shards</td>
+                <td><code>DatagramChannel</code> (stateless packet handlers)</td>
+                <td>Reactor datagram callback (stateless)</td>
+                <td><code>UdpSocket</code> (session table built by application)</td>
+              </tr>
+              <tr>
+                <td><strong>TLS &amp; Custom Crypto</strong></td>
+                <td>Built-in single-cert TLS 1.3 via <code>std.tls</code>; pluggable <code>WithTransportAdapter</code> for mTLS / GM TLCP</td>
+                <td><code>SslHandler</code> (JDK SSL or BoringSSL/OpenSSL native)</td>
+                <td>External TLS wrapping or proxy termination</td>
+                <td><code>tokio-rustls</code> / <code>tokio-native-tls</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>When to Choose smart-socket</h2>
+        <ul>
+          <li>You are building high-throughput TCP, HTTP, MQTT, RPC, or database protocol engines in <strong>Lin 0.22.0+</strong> and want zero transitive dependencies.</li>
+          <li>You need predictable zero-allocation hot paths (<code>ReadBuffer</code> SIMD scan at <code>19.23 GB/s</code>, <code>ByteTree[V]</code> header lookup at <code>96.4 ns</code>, <code>FixedByteBuf</code> at <code>56.5 ns</code>, and <code>SharedBytes</code> broadcast at <code>618.9 MB/s</code>).</li>
+          <li>You want <code>directWrite</code> single-fiber pipelining (measured <code>1.92M&ndash;2.14M RPS</code> on <code>c=64, p=16</code> bursts) without giving up ergonomic structured M:N coroutines.</li>
+        </ul>
+
+        <h2>Honest Trade-Offs &amp; Known Limitations</h2>
+        <ul>
+          <li><strong>TLS 1.3 &amp; CustomTransport loop</strong>: Because <code>std.tls.TlsStream</code> requires <code>var self</code> for both reads and writes, TLS 1.3 and <code>CustomTransport</code> sessions run a single-owner I/O loop with a short poll read timeout (<code>20 ms</code> Unix / <code>50 ms</code> Windows) rather than two independent reader/writer coroutines.</li>
+          <li><strong>Strict framing bounds</strong>: <code>LengthFieldProtocol</code> supports <code>headerBytes</code> of <code>2</code> or <code>4</code> only, and all built-in codecs enforce <code>maxFrameBytes</code> / <code>maxLineBytes</code> before allocating payload buffers.</li>
+          <li><strong>Ecosystem maturity</strong>: Netty and Tokio have decade-old third-party protocol ecosystems (HTTP/2, gRPC, SCTP, io_uring). In Lin, higher-level protocols live in sibling packages (<code>smart-http</code>, <code>tls</code>, <code>tlcp</code>, <code>quic</code>, <code>grpc</code>, <code>smart-mqtt</code>) layered directly on top of <code>smart-socket</code>.</li>
+        </ul>
+
+        <div class="callout">
+          <p>Next step: read the <a href="../../guides/zero-copy-framing/" style="color:var(--brand);font-weight:700;">Zero-Copy Framing &amp; directWrite Guide &rarr;</a> or return to <a href="../../" style="color:var(--brand);font-weight:700;">smart-socket Overview</a>.</p>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>smart-socket v0.2.11 &middot; Lin Programming Language &middot; Apache-2.0</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="https://lin-community.github.io/grove/">Grove</a> &middot; <a href="https://lin-community.github.io/arbor/">Arbor</a> &middot; <a href="https://lin-community.github.io/acorn/">Acorn</a></span>
+      </div>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

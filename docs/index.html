@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>smart-socket 0.2.11 · Pure-Lin TCP/TLS/UDP Engine for Lin Programming Language</title>
+  <meta name="description" content="smart-socket 0.2.11 for the Lin Programming Language (Lin Lang): zero-dependency pure-Lin TCP/TLS/UDP long-connection engine with 19.23 GB/s SIMD scanning, 2.14M RPS directWrite fibers, ByteTree, FixedByteBuf, and sharded UDP sessions.">
+  <link rel="canonical" href="https://lin-community.github.io/smart-socket/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-socket/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/smart-socket/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-socket/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="smart-socket · Lin Programming Language">
+  <meta property="og:title" content="smart-socket 0.2.11 · Pure-Lin TCP/TLS/UDP Engine for Lin Lang">
+  <meta property="og:description" content="Zero-dependency pure-Lin M:N coroutine transport engine: 19.23 GB/s SIMD FindBytes, 463.5 MB/s zero-copy 100-frame decode, 1.92M-2.14M RPS directWrite mode, and sharded UDP virtual sessions.">
+  <meta property="og:url" content="https://lin-community.github.io/smart-socket/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="smart-socket 0.2.11 · Pure-Lin TCP/TLS/UDP Engine for Lin Programming Language">
+  <meta name="twitter:description" content="Minimalist zero-dependency TCP/TLS/UDP engine for Lin Lang: 19.23 GB/s SIMD framing, directWrite fibers, ByteTree, and sharded UDP.">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "smart-socket",
+    "alternateName": "smart-socket for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.2.11",
+    "codeRepository": "https://github.com/lin-community/smart-socket",
+    "url": "https://lin-community.github.io/smart-socket/",
+    "description": "Pure-Lin minimalist high-performance TCP/TLS/UDP long-connection engine with immutable SharedBytes zero-copy broadcasting, SIMD ReadBuffer scanning, zero-alloc PeekLengthField decoding, sharded ordered UDP virtual sessions, SwitchableProtocol hot upgrades, and pluggable CustomTransport."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">smart-socket</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#inspector">Protocol Lab</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/netty-gnet-tokio/">Compare</a>
+        <a href="guides/zero-copy-framing/">Framing Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="pill-btn" href="zh/" lang="zh-CN">中文</a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="pill-btn" href="https://github.com/lin-community/smart-socket" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-pure"><span class="pulse-dot" aria-hidden="true"></span>v0.2.11 &middot; 100% Pure Lin &middot; 0 External Deps</span>
+            <span class="pill">Lin &gt;= 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1>Minimalist TCP / TLS / UDP Long-Connection Engine</h1>
+          <p class="hero-lead">
+            Built on the <strong>Lin Programming Language</strong>&apos;s M:N coroutines and native netpoller
+            (<code>kqueue</code>/<code>epoll</code>/<code>IOCP</code>). Zero FFI, bounded <code>fixed</code>-pinned
+            SIMD framing, fiber-local <code>directWrite</code>, flat <code>ByteTree[V]</code> lookup, and sharded UDP virtual sessions.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="guides/zero-copy-framing/">Zero-Copy Framing Guide <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            <a class="btn btn-secondary" href="vs/netty-gnet-tokio/">vs Netty / gnet / Tokio</a>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi"><div class="kpi-val">19.23 GB/s</div><div class="kpi-lbl">SIMD FindBytes (0 B/op)</div></div>
+            <div class="kpi"><div class="kpi-val">2.14M RPS</div><div class="kpi-lbl">directWrite (c=64, p=16)</div></div>
+            <div class="kpi"><div class="kpi-val">463.5 MB/s</div><div class="kpi-lbl">Zero-Copy 100 Frames</div></div>
+            <div class="kpi"><div class="kpi-val">618.9 MB/s</div><div class="kpi-lbl">500-Session Broadcast</div></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml &amp; echo_server.lin (Lin 0.22.0)</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">Copy</button>
+          </div>
+          <pre id="heroCode">// lin.toml
+// smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.11" }
+
+import smart_socket
+
+pub fun Main() {
+	let proto = smart_socket.LengthFieldProtocol(4, false, 65_536)
+	let monitor = smart_socket.MonitorPlugin[List[U8]].New()
+	let enc = proto.encode
+
+	let processor = smart_socket.MessageProcessor[List[U8]]{
+		process: (s, msg) => {
+			var out = List[U8].WithCapacity(msg.Len() + 4)
+			match enc(msg, var out) {
+				.Ok(_) => { _ = s.WriteOwned(var out) }
+				.Err(_) => { s.Close(true) }
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+
+	var server = smart_socket.QuickServer[List[U8]].New(proto, processor)
+		.WithMonitor(monitor)
+	_ = server.Listen("127.0.0.1", 8080u16)
+	_ = server.Serve()
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="inspector">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Interactive Protocol Lab</span>
+          <h2>Framing, Concurrency Mode &amp; Transport Matrix</h2>
+          <p>Select a framing protocol, fiber execution model, and transport layer to inspect wire boundaries, measured <code>Lin 0.22.0</code> throughput, and ready-to-copy bootstrap code.</p>
+        </div>
+
+        <div class="inspector" id="protocolInspector">
+          <div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">1. Protocol Framing</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="proto" data-val="length">LengthField</button>
+                <button class="seg-btn" type="button" data-group="proto" data-val="delimiter">Delimiter (SIMD)</button>
+                <button class="seg-btn" type="button" data-group="proto" data-val="switchable">SwitchableProtocol</button>
+                <button class="seg-btn" type="button" data-group="proto" data-val="udp">UdpServer[T]</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">2. Concurrency &amp; Write Path</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="mode" data-val="direct">directWrite (1-Fiber)</button>
+                <button class="seg-btn" type="button" data-group="mode" data-val="async">Full-Duplex WriteBatch</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">3. Transport Layer</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="transport" data-val="tcp">Plain TCP</button>
+                <button class="seg-btn" type="button" data-group="transport" data-val="tls">TLS 1.3 (std.tls)</button>
+                <button class="seg-btn" type="button" data-group="transport" data-val="custom">CustomTransport</button>
+              </div>
+            </div>
+            <div class="wire-bar" aria-label="Wire layout">
+              <div class="wire-seg wire-hdr" id="wireHdr">4B Len (BE)</div>
+              <div class="wire-seg wire-body" id="wireBody">Payload Slice[U8] (0-copy)</div>
+              <div class="wire-seg wire-tail" id="wireTail">Cap: maxFrameBytes</div>
+            </div>
+            <div class="stat-grid">
+              <div class="stat-box"><strong id="statBench">2.9 us · 463.5 MB/s</strong><span>Measured Framing Baseline</span></div>
+              <div class="stat-box"><strong id="statAlloc">0 B/op · 0 allocs/op</strong><span>Hot-Path Allocation</span></div>
+              <div class="stat-box"><strong id="statMode">1.92M–2.14M RPS</strong><span>Write-Path Scaling</span></div>
+              <div class="stat-box"><strong id="statTransport">Plain TCP</strong><span>I/O Loop Model</span></div>
+            </div>
+            <p id="inspectorNote" style="font-size:14px;color:var(--text);"></p>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span>Generated Configuration Snippet</span>
+              <button class="copy-btn" type="button" data-copy-target="inspectorCode">Copy</button>
+            </div>
+            <pre id="inspectorCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Core Architecture</span>
+          <h2>Six Building Blocks for Protocol Stacks</h2>
+          <p><code>smart-socket</code> powers <code>smart-http</code>, <code>smart-mqtt</code>, <code>redis</code>, <code>mysql</code>, and <code>postgres</code> in the Lin ecosystem without adding a single transitive dependency.</p>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3>64B Min-SIMD &amp; Zero-Copy Decode</h3>
+            <p><code>ReadBuffer.FindByte</code> / <code>FindBytes</code> use <code>core.simd.U8x16</code> (19.23 GB/s). <code>PeekLengthField</code> and <code>DecodeLengthFramesZeroCopy</code> slice 100 sticky frames in 2.9 us with 0 allocations.</p>
+            <div class="tag-list"><span class="tag">ReadBuffer</span><span class="tag">PeekSlice</span><span class="tag">0 B/op</span></div>
+          </div>
+          <div class="card">
+            <h3>Flat ByteTree[V] &amp; FixedByteBuf</h3>
+            <p>Cache-resident 2-array compressed radix trie with O(1) 256-entry root jump table, ASCII case-folding, and lock-free frozen reads (4.1&times;&ndash;5.5&times; faster than wire <code>Map[String, I64]</code>), paired with <code>@NoGC</code> <code>FixedByteBuf</code>.</p>
+            <div class="tag-list"><span class="tag">MatchAsciiFold</span><span class="tag">MatchUntil</span><span class="tag">@NoGC</span></div>
+          </div>
+          <div class="card">
+            <h3>Fiber-Local directWrite Mode</h3>
+            <p><code>ServerOptions.directWrite = true</code> runs 1 M:N fiber per connection with a coalesced <code>outBuf</code>, vectored flush, <code>SendFileOut</code>, and high-water <code>outBufMaxRetain</code> shrink &mdash; up to 1.92M&ndash;2.14M RPS (3.11&times; on <code>c=64, p=16</code>).</p>
+            <div class="tag-list"><span class="tag">AppendOut</span><span class="tag">FlushOutVectored</span><span class="tag">SetUserData</span></div>
+          </div>
+          <div class="card">
+            <h3>Immutable SharedBytes Broadcast</h3>
+            <p><code>SharedBytes</code> + <code>WriteBatch.Single</code> writes large frames directly from <code>Slice[U8]</code> without copying, while <code>WriteBatch.Coalesced</code> merges small writes. <code>SessionHub.BroadcastShared</code> reaches 618.9 MB/s across 500 sessions.</p>
+            <div class="tag-list"><span class="tag">SharedBytes</span><span class="tag">WriteBatch</span><span class="tag">SessionHub</span></div>
+          </div>
+          <div class="card">
+            <h3>Hot Upgrades &amp; CustomTransport</h3>
+            <p><code>SwitchableProtocol[T]</code> upgrades text handshakes to binary frames with zero sticky-byte loss and zero type erasure. <code>WithTransportAdapter</code> plugs in mTLS or GM TLCP streams without coupling dependencies.</p>
+            <div class="tag-list"><span class="tag">SwitchableProtocol</span><span class="tag">CustomTransport</span><span class="tag">Hijack</span></div>
+          </div>
+          <div class="card">
+            <h3>Sharded Ordered UDP &amp; Plugins</h3>
+            <p><code>UdpServer[T]</code> maps remote peers onto stateful <code>UdpSession</code> handles with 0 idle coroutines/peer, Fail-Closed caps, TTL eviction, and <code>Fnv1a64</code> ordered shards. Includes <code>@Align(64)</code> <code>MonitorPlugin</code>, <code>HeartPlugin</code>, and <code>RateLimiterPlugin</code>.</p>
+            <div class="tag-list"><span class="tag">UdpServer[T]</span><span class="tag">MonitorPlugin</span><span class="tag">Fnv1a64</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Real Measured Evidence</span>
+          <h2>Performance Baselines (Lin 0.22.0, <code>--opt speed</code>)</h2>
+          <p>Measured with <code>lin bench --opt speed --time 100ms --samples 3 .</code> on <code>aarch64-macos</code> (<code>smart-socket@0.2.11</code>, <code>65/65</code> tests passing across default, <code>--opt speed</code>, <code>--race</code>, and <code>--ubsan</code>; <code>25/25</code> <code>// SAFETY:</code> audited).</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th class="num">Median</th>
+                <th class="num">+/-</th>
+                <th class="num">Throughput</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchFindBytesSimd4K</code> (4 KiB <code>\r\n\r\n</code>)</td><td class="num accent">198.4 ns</td><td class="num">7.1%</td><td class="num accent">19.23 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchReadBufferCompact</code></td><td class="num accent">107.9 ns</td><td class="num">1.2%</td><td class="num accent">8.84 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFixedByteBufHttpHead</code></td><td class="num accent">56.5 ns</td><td class="num">0.4%</td><td class="num accent">708.5 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchHubBroadcastShared500</code> (500 sessions)</td><td class="num accent">49.3 us</td><td class="num">4.1%</td><td class="num accent">618.9 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchLengthFieldZeroCopy1K</code> (100 sticky frames)</td><td class="num accent">2.9 us</td><td class="num">0.7%</td><td class="num accent">463.5 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchWriteBatchCoalesce100</code> (100 &times; 64B)</td><td class="num accent">16.6 us</td><td class="num">2.2%</td><td class="num accent">367.5 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchByteTreeHeaderFold32</code></td><td class="num accent">96.4 ns</td><td class="num">1.6%</td><td class="num accent">138.6 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchLengthFieldDecode1K</code> (allocating 100 frames)</td><td class="num">24.8 us</td><td class="num">1.6%</td><td class="num">53.8 MB/s</td><td class="num">6.3 KB</td><td class="num">203</td></tr>
+              <tr><td><code>BenchMonitorSnapshot</code></td><td class="num accent">18.6 ns</td><td class="num">0.3%</td><td class="num">&mdash;</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchEchoRoundTrip</code> (64B TCP loopback)</td><td class="num">32.9 us</td><td class="num">5.0%</td><td class="num">2.0 MB/s</td><td class="num">505 B</td><td class="num">9</td></tr>
+              <tr><td><code>BenchConcurrentEcho16</code> (16 TCP conns)</td><td class="num">178.0 us</td><td class="num">1.5%</td><td class="num">5.8 MB/s</td><td class="num">2.5 KB</td><td class="num">52</td></tr>
+              <tr><td><code>BenchUdpEchoRoundTrip</code> (64B UDP loopback)</td><td class="num">22.0 us</td><td class="num">1.9%</td><td class="num">2.9 MB/s</td><td class="num">1.4 KB</td><td class="num">24</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <p><strong>62s Concurrent Stress &amp; Fault-Injection (<code>aarch64-macos</code>, Lin 0.22.0 <code>--opt speed</code>):</strong> 10 workers (8 healthy persistent TCP + 2 adversarial) verified <code>608,748</code> frames (<code>1.91 GiB</code>, <code>31.53 MB/s</code>, <code>p50=93 us</code>), rejected &amp; recovered <code>3,122 / 3,122</code> injected faults (half-close mid-header/mid-body, oversized length-field DoS, corrupt UTF-8), held <code>36.34 MiB</code> peak RSS, and left <code>0</code> active sessions after shutdown with <code>0</code> unexpected errors. (24h <code>x86_64-linux</code> soak has not been run on macOS.)</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Deep Dives</span>
+          <h2>Guides &amp; Architectural Comparisons</h2>
+        </div>
+        <div class="grid-2">
+          <a class="card" href="vs/netty-gnet-tokio/">
+            <h3>smart-socket vs Netty vs gnet vs Tokio &rarr;</h3>
+            <p>Honest architectural comparison across runtime model, zero-FFI purity, framing/SIMD primitives, UDP virtual sessions, and known trade-offs.</p>
+          </a>
+          <a class="card" href="guides/zero-copy-framing/">
+            <h3>Zero-Copy Framing &amp; directWrite Guide &rarr;</h3>
+            <p>Step-by-step patterns for <code>ReadBuffer</code>, <code>DecodeLengthFramesZeroCopy</code>, <code>ByteTree[V]</code>, <code>FixedByteBuf</code>, <code>directWrite</code>, and half-close / DoS hardening.</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>smart-socket v0.2.11</h4>
+          <p>Pure-Lin TCP/TLS/UDP long-connection engine for the Lin Programming Language. Licensed under Apache-2.0.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="./">Overview (EN)</a></li>
+            <li><a href="zh/">概览 (中文)</a></li>
+            <li><a href="vs/netty-gnet-tokio/">vs Netty / gnet / Tokio</a></li>
+            <li><a href="guides/zero-copy-framing/">Zero-Copy Framing Guide</a></li>
+            <li><a href="llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Protocol Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/smart-http/">smart-http</a></li>
+            <li><a href="https://lin-community.github.io/tls/">tls (Pure-Lin TLS 1.3)</a></li>
+            <li><a href="https://github.com/lin-community/smart-socket" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/">Grove Extension Kit</a></li>
+            <li><a href="https://lin-community.github.io/arbor/">Arbor Web Framework</a></li>
+            <li><a href="https://lin-community.github.io/acorn/">Acorn CLI Toolkit</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin Programming Language</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Built for Lin 0.22.0 &middot; Zero external CDNs &middot; Self-hosted Inter Variable</span>
+        <span>https://lin-community.github.io/smart-socket/</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="index.js" defer></script>
+</body>
+</html>

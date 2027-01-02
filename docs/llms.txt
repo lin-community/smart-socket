@@ -1,0 +1,44 @@
+# smart-socket 0.2.11 — Pure-Lin TCP/TLS/UDP Long-Connection Engine (Lin Programming Language)
+
+> Pure-Lin (`[pure]`, 0 FFI, 0 external dependencies) minimalist high-performance TCP/TLS/UDP long-connection engine built on Lin's M:N coroutines and netpoller (`kqueue`/`epoll`/`IOCP`).
+> Website: https://lin-community.github.io/smart-socket/
+> Repository: https://github.com/lin-community/smart-socket
+> License: Apache-2.0
+> Lin Requirement: >=0.22.0
+
+## Install
+
+```toml
+[dependencies]
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.11" }
+```
+
+## Core Architecture & APIs
+
+- **Zero-Copy Framing & SIMD Scanning**: `ReadBuffer` (`PeekLengthField`, `PeekSlice`, 64B Min-SIMD `FindByte`/`FindByteFrom`/`FindBytes`/`FindBytesFrom`, `ShrinkIfOversized`), `DecodeLengthFramesZeroCopy`, `LengthFieldProtocol`, `DelimiterProtocol`, `FixedLengthProtocol`, `LineProtocol`, `IsValidUtf8Bytes`.
+- **Flat Zero-Alloc Lookup & Wire Buffers**: `ByteTree[V]` (`New`, `NewAsciiFold`, `Insert`, `Freeze`, `Match`, `MatchAsciiFold`, `MatchLongestPrefix`, `MatchUntil`, `MatchUntilAsciiFold`), `FixedByteBuf` (`WriteBytes`, `WriteU16Be`/`U32Be`/`U64Be`, `WriteI64Ascii`, `WriteU64Hex`), `SharedBytes`, `WritePayload`, `WriteBatch` (`Single`/`Coalesced`), `WriteBuffer`.
+- **Direct-Write & Dual-Mode Concurrency**: `ServerOptions.directWrite = true` single-fiber mode (`Session.AppendOut`/`WriteOutWith`/`FlushOut`/`FlushOutVectored*`/`SendFileOut`/`BufferedReadLen`, `outBufMaxRetain` shrink) + `QuickServer.WithSessionFactory` / `WithProcessorFactory` + lock-free `SetUserData` / `SetRawAttachment`; full-duplex reader/writer coroutines for plain TCP; single-owner protected I/O loop for TLS 1.3 (`std.tls`) and `CustomTransport`.
+- **Hot Protocol Upgrades & Pluggable Transports**: `QuickServer.WithProtocolFactory` + `SwitchableProtocol[T]` for zero-loss sticky-packet protocol switching; `WithTransportAdapter` for `CustomTransport` (mTLS, TLCP, custom encryption); `Hijack`/`HijackedConn`/`SpliceTcp`.
+- **Sharded Ordered UDP Virtual Sessions**: `UdpServer[T]`, `UdpSession`, `UdpClient[T]`, `UdpOptions` (0 idle coroutines per peer, Fail-Closed hard caps, TTL eviction, `Fnv1a64(remoteAddr) % workerCount` ordered shards).
+- **Plugins & Hub**: `Plugin[T]`, `HeartPlugin[T]`, `MonitorPlugin[T]` (`@Align(64)` sharded `MonitorCounters`, `MonitorSnapshot`), `RateLimiterPlugin[T]`, `SessionHub` (`Broadcast`, `BroadcastShared`, `BroadcastAllShared`).
+
+## Measured Performance (`Lin 0.22.0`, `--opt speed`, `aarch64-macos`)
+
+- `BenchFindBytesSimd4K` (4 KiB `\r\n\r\n`): `198.4 ns` (`19.23 GB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchReadBufferCompact`: `107.9 ns` (`8.84 GB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchFixedByteBufHttpHead`: `56.5 ns` (`708.5 MB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchHubBroadcastShared500` (500 sessions): `49.3 us` (`618.9 MB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchLengthFieldZeroCopy1K` (100 sticky frames): `2.9 us` (`463.5 MB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchWriteBatchCoalesce100` (100 x 64B `SharedBytes`): `16.6 us` (`367.5 MB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchByteTreeHeaderFold32`: `96.4 ns` (`138.6 MB/s`, `0 B/op`, `0 allocs/op`)
+- `BenchMonitorSnapshot`: `18.6 ns` (`0 B/op`, `0 allocs/op`)
+- `BenchEchoRoundTrip` (64B TCP loopback): `32.9 us` (`2.0 MB/s`)
+- `BenchUdpEchoRoundTrip` (64B UDP loopback): `22.0 us` (`2.9 MB/s`)
+- Pipelined `directWrite` (`c=64, p=16`): `1.92M-2.14M RPS` (`3.11x` vs async queue mode).
+
+## Pages
+
+- Home (EN): https://lin-community.github.io/smart-socket/
+- Home (ZH): https://lin-community.github.io/smart-socket/zh/
+- Comparison: https://lin-community.github.io/smart-socket/vs/netty-gnet-tokio/
+- Guide: https://lin-community.github.io/smart-socket/guides/zero-copy-framing/

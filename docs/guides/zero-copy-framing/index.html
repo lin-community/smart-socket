@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Zero-Copy Framing &amp; directWrite Guide · smart-socket for Lin Programming Language</title>
+  <meta name="description" content="Practical guide to zero-copy TCP framing in smart-socket 0.2.11 (Lin Programming Language): ReadBuffer SIMD scans, PeekLengthField, ByteTree, FixedByteBuf, directWrite fibers, and DoS hardening.">
+  <link rel="canonical" href="https://lin-community.github.io/smart-socket/guides/zero-copy-framing/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-socket/guides/zero-copy-framing/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-socket/guides/zero-copy-framing/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="smart-socket · Lin Programming Language">
+  <meta property="og:title" content="Zero-Copy Framing &amp; directWrite Guide — smart-socket 0.2.11">
+  <meta property="og:description" content="Build 0-alloc TCP servers in Lin Lang using ReadBuffer, DecodeLengthFramesZeroCopy, ByteTree[V], FixedByteBuf, and directWrite.">
+  <meta property="og:url" content="https://lin-community.github.io/smart-socket/guides/zero-copy-framing/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Zero-Copy Framing &amp; directWrite Guide · smart-socket (Lin Lang)">
+  <meta name="twitter:description" content="Zero-allocation framing, SIMD delimiter search, directWrite fibers, and half-close DoS defenses in smart-socket 0.2.11.">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-socket/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Zero-Copy Framing and directWrite Guide for smart-socket 0.2.11",
+    "description": "Step-by-step guide to zero-allocation framing, ByteTree, FixedByteBuf, directWrite fibers, and DoS hardening in smart-socket for the Lin Programming Language.",
+    "url": "https://lin-community.github.io/smart-socket/guides/zero-copy-framing/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "smart-socket",
+      "softwareVersion": "0.2.11",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/smart-socket",
+      "url": "https://lin-community.github.io/smart-socket/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">smart-socket</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/netty-gnet-tokio/">Compare</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="crumb">
+          <a href="../../">smart-socket</a><span>/</span><span>Guides</span><span>/</span><span>Zero-Copy Framing</span>
+        </div>
+        <h1>Zero-Copy Framing &amp; <code>directWrite</code> Guide</h1>
+        <p class="subpage-lead">
+          How to eliminate per-frame heap allocations, lock contention, and write-queue channel hops in
+          <strong>smart-socket 0.2.11</strong> on <strong>Lin 0.22.0</strong>.
+        </p>
+
+        <h2>1. Zero-Copy Sticky-Frame Decoding</h2>
+        <p>
+          Standard allocating codecs copy each payload into a new <code>List[U8]</code> (<code>24.8 us</code> / <code>203 allocs</code> per 100 sticky frames).
+          When your processor can inspect frame bytes synchronously, use <code>DecodeLengthFramesZeroCopy</code> or <code>ReadBuffer.PeekLengthField</code> + <code>PeekSlice</code>
+          to process 100 sticky frames in <strong>2.9 us (463.5 MB/s)</strong> with <strong>0 B/op</strong>.
+        </p>
+        <div class="code-card">
+          <div class="code-head">
+            <span>zero_copy_decode.lin</span>
+            <button class="copy-btn" type="button" data-copy-target="guideCode1">Copy</button>
+          </div>
+          <pre id="guideCode1">import smart_socket
+
+// Enforce maxFrameBytes BEFORE touching any payload bytes.
+pub fun DrainFrames(buf: ^smart_socket.ReadBuffer) -> I64 ! smart_socket.SocketError {
+	var count: I64 = 0
+	try smart_socket.DecodeLengthFramesZeroCopy(buf, 4, false, 65_536, (payload: Slice[U8]) => {
+		// payload borrows directly from ReadBuffer with 0 heap allocations.
+		count += payload.Len()
+		.Ok(.())
+	})
+	.Ok(count)
+}</pre>
+        </div>
+
+        <h2>2. Fiber-Local <code>directWrite</code> + Lock-Free Per-Connection State</h2>
+        <p>
+          For pipelined request/response protocols (such as HTTP/1.1 or Redis RESP), enable <code>WithDirectWrite(true)</code>.
+          Each TCP connection runs inside a single M:N fiber with its own coalesced <code>outBuf</code>, eliminating the writer goroutine,
+          channel hop, and global session map lock. Combine with <code>WithSessionFactory</code> and lock-free <code>SetUserData</code>
+          to push <code>1.92M&ndash;2.14M RPS</code> on pipelined workloads.
+        </p>
+        <div class="code-card">
+          <div class="code-head">
+            <span>direct_write_server.lin</span>
+            <button class="copy-btn" type="button" data-copy-target="guideCode2">Copy</button>
+          </div>
+          <pre id="guideCode2">import smart_socket
+
+pub fun StartDirectServer(proto: smart_socket.Protocol[List[U8]], proc: smart_socket.MessageProcessor[List[U8]]) {
+	var server = smart_socket.QuickServer[List[U8]].New(proto, proc)
+		.WithDirectWrite(true)
+	// Inside processor.process(s, msg):
+	//   s.AppendOut(replyBytes.AsSlice())
+	//   if s.BufferedReadLen() == 0 { _ = s.FlushOut() }
+	_ = server.Listen("127.0.0.1", 8080u16)
+	_ = server.Serve()
+}</pre>
+        </div>
+
+        <h2>3. Zero-Alloc Wire Lookup &amp; Header Formatting</h2>
+        <p>
+          Use <code>ByteTree[V]</code> (frozen 2-array compressed radix trie) to dispatch HTTP headers, commands, or static routes directly on <code>Slice[U8]</code>
+          without allocating temporary <code>String</code> keys (<code>96.4 ns</code> / <code>0 B/op</code>), and format wire responses with <code>FixedByteBuf</code> (<code>56.5 ns</code> / <code>0 B/op</code>).
+        </p>
+        <div class="code-card">
+          <div class="code-head">
+            <span>bytetree_and_fixedbuf.lin</span>
+            <button class="copy-btn" type="button" data-copy-target="guideCode3">Copy</button>
+          </div>
+          <pre id="guideCode3">import smart_socket
+
+pub fun BuildHeaderLookup() -> smart_socket.ByteTree[I64] {
+	var tree = smart_socket.ByteTree[I64].NewAsciiFold()
+	tree.Insert("content-length".Bytes(), 1)
+	tree.Insert("transfer-encoding".Bytes(), 2)
+	tree.Insert("connection".Bytes(), 3)
+	tree.Freeze()
+	tree
+}</pre>
+        </div>
+
+        <h2>4. Pre-Allocation Bounds &amp; Fault Hardening Checklist</h2>
+        <ul>
+          <li><strong>Always cap frames before allocation</strong>: pass explicit <code>maxFrameBytes</code> / <code>maxLineBytes</code> to <code>LengthFieldProtocol</code>, <code>DelimiterProtocol</code>, and <code>LineProtocol</code>. Oversized headers fail closed immediately without allocating payload memory.</li>
+          <li><strong>Shrink burst buffers</strong>: call <code>ReadBuffer.ShrinkIfOversized</code> and rely on <code>outBufMaxRetain</code> in <code>directWrite</code> mode so rare large payloads never pin RSS permanently.</li>
+          <li><strong>Broadcast with <code>SharedBytes</code></strong>: wrap fan-out payloads once in <code>SharedBytes</code> and send via <code>SessionHub.BroadcastShared</code> (<code>618.9 MB/s</code>, <code>0 B/op</code>) instead of cloning per subscriber.</li>
+          <li><strong>Verify under <code>--race</code> and <code>--ubsan</code></strong>: run <code>lin test --no-cache --race .</code> and <code>lin test --no-cache --ubsan .</code> on custom protocols before shipping.</li>
+        </ul>
+
+        <div class="callout">
+          <p>Read next: <a href="../../vs/netty-gnet-tokio/" style="color:var(--brand);font-weight:700;">smart-socket vs Netty vs gnet vs Tokio &rarr;</a> or <a href="../../" style="color:var(--brand);font-weight:700;">Back to smart-socket Home</a>.</p>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>smart-socket v0.2.11 &middot; Lin Programming Language &middot; Apache-2.0</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="https://lin-community.github.io/grove/">Grove</a> &middot; <a href="https://lin-community.github.io/arbor/">Arbor</a> &middot; <a href="https://lin-community.github.io/acorn/">Acorn</a></span>
+      </div>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>
