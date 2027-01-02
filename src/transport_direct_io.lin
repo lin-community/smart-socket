@@ -263,12 +263,12 @@ fun FinalizeHijackInCallback(st: ^SessionState, tr: HijackTransport, tail: List[
 		}
 	}
 	wb.CloseQueue()
-	_ = (*st).pauseWake.TrySend(true)
+	_ = (*st).pauseWake.TrySend(.())
 	match tr {
 		.Plain(tcp, writerDone) => {
 			let writeOk = match <-writerDone {
-				.Some(ok) => ok
-				.None => false
+				.Some(.Ok) => true
+				_ => false
 			}
 			var t = tcp
 			if !writeOk {

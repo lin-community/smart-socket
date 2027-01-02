@@ -40,7 +40,7 @@ def Session {
 			closing: atomic.Bool.New(false)
 			hijacked: atomic.Bool.New(false)
 			paused: atomic.Bool.New(false)
-			pauseWake: Channel[Bool].New(1)
+			pauseWake: Channel[Unit].New(1)
 			lastReadMs: atomic.I64.New(now)
 			lastWriteMs: atomic.I64.New(now)
 			readIdleFired: atomic.Bool.New(false)
@@ -156,7 +156,7 @@ def Session {
 					}
 					.None => {
 						(*st).wb.CloseQueue()
-						_ = (*st).pauseWake.TrySend(true)
+						_ = (*st).pauseWake.TrySend(.())
 						match chOpt {
 							.Some(ch) => match <-ch {
 								.Some(res) => res
@@ -336,7 +336,8 @@ def Session {
 				return .Ok(.())
 			}
 		}
-		let ack = Channel[Bool].New(1)
+		// Buffered one-shot flush-result channel for the public `WriteBuffer.EnqueueFlushAck` API.
+		let ack = Channel[Bool].New(2)
 		try (*st).wb.EnqueueFlushAck(ack)
 		if (*st).directWrite {
 			(*st).hasAsyncWrites.Store(true)

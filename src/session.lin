@@ -192,8 +192,13 @@ def HijackedConn {
 	}
 }
 
+enum WriterOutcome {
+	Ok
+	Failed
+}
+
 enum HijackTransport {
-	Plain(net.TcpStream, Channel[Bool])
+	Plain(net.TcpStream, Channel[WriterOutcome])
 	DirectPlain(net.TcpStream)
 	Tls(^tls.Stream[net.TcpStream])
 	Custom(CustomTransport)
@@ -257,7 +262,7 @@ struct SessionState {
 	closing: atomic.Bool
 	hijacked: atomic.Bool
 	paused: atomic.Bool
-	pauseWake: Channel[Bool]
+	pauseWake: Channel[Unit]
 	lastReadMs: atomic.I64
 	lastWriteMs: atomic.I64
 	readIdleFired: atomic.Bool

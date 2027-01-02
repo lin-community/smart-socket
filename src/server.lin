@@ -37,7 +37,7 @@ struct ServerRuntime[T] {
 	listener: ?net.TcpListener
 	sessions: Mutex[Map[I64, ActiveSessionEntry[T]]]
 	wg: sync.WaitGroup
-	idleStop: Channel[Bool]
+	idleStop: Channel[Unit]
 	coarseNowMs: ^atomic.I64
 	hasCoarseClock: Bool
 }
@@ -217,7 +217,7 @@ def[T] QuickServer[T] {
 			listener: .Some(listener)
 			sessions: Mutex[Map[I64, ActiveSessionEntry[T]]].New(Map[I64, ActiveSessionEntry[T]].New())
 			wg: sync.WaitGroup.New()
-			idleStop: Channel[Bool].New(1)
+			idleStop: Channel[Unit].New(1)
 			coarseNowMs: box atomic.I64.New(NowMs())
 			hasCoarseClock: self.opts.EffectiveIdleScanMs() > 0
 		}
@@ -276,7 +276,7 @@ def[T] QuickServer[T] {
 		if !(*rt).running.CompareExchange(true, false) {
 			return
 		}
-		_ = (*rt).idleStop.TrySend(true)
+		_ = (*rt).idleStop.TrySend(.())
 		match (*rt).listener {
 			.Some(l) => {
 				var lc = l

@@ -31,7 +31,7 @@ pub fun RunPlainSession[T](
 		return
 	}
 
-	let writerDone = Channel[Bool].New(1)
+	let writerDone = Channel[WriterOutcome].New(1)
 	// Writer coroutine allocates batchBuf lazily (0 B for idle or `.Single`-only sessions).
 	let writerHandle = spawn {
 		var wtcp = tcp
@@ -63,7 +63,7 @@ pub fun RunPlainSession[T](
 		if shouldClose {
 			wtcp.Close()
 		}
-		_ = writerDone.TrySend(writeOk)
+		_ = writerDone.TrySend(if writeOk { .Ok } else { .Failed })
 	}
 
 	let initialReadCap = if opts.readBufferBytes > 0 && opts.readBufferBytes < 2048 {
@@ -165,8 +165,8 @@ pub fun RunPlainSession[T](
 		wb.CloseQueue()
 		_ = writerHandle.Join()
 		let writeOk = match <-writerDone {
-			.Some(ok) => ok
-			.None => false
+			.Some(.Ok) => true
+			_ => false
 		}
 		let handoffCh = (*st).hijackMu.With { slot =>
 			(*slot).handedOff = true

@@ -237,7 +237,7 @@ def Session {
 	/// Resumes decoding and delivery of inbound messages.
 	pub fun ResumeRead(self) {
 		(*self.state).paused.Store(false)
-		_ = (*self.state).pauseWake.TrySend(true)
+		_ = (*self.state).pauseWake.TrySend(.())
 	}
 
 	/// Stores a string attachment associated with `key` on this session (lazily allocates map).
@@ -290,7 +290,7 @@ def Session {
 		}
 		if immediate {
 			(*st).wb.CloseImmediate()
-			_ = (*st).pauseWake.TrySend(true)
+			_ = (*st).pauseWake.TrySend(.())
 			match (*st).tcp {
 				.Some(t) => {
 					var tc = t
@@ -300,7 +300,7 @@ def Session {
 			}
 		} else {
 			(*st).wb.CloseQueue()
-			_ = (*st).pauseWake.TrySend(true)
+			_ = (*st).pauseWake.TrySend(.())
 		}
 	}
 

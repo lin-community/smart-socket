@@ -30,7 +30,7 @@ struct UdpServerRuntime[T] {
 	recvSock: net.UdpSocket
 	sendMu: Mutex[net.UdpSocket]
 	workers: List[Channel[UdpTask[T]]]
-	sweepStop: Channel[Bool]
+	sweepStop: Channel[Unit]
 	wg: sync.WaitGroup
 }
 
@@ -172,7 +172,7 @@ def[T] UdpServer[T] {
 			recvSock: sock
 			sendMu: Mutex[net.UdpSocket].New(sock)
 			workers: workers
-			sweepStop: Channel[Bool].New(1)
+			sweepStop: Channel[Unit].New(1)
 			wg: sync.WaitGroup.New()
 		}
 		self.rt = .Some(runtime)
@@ -228,7 +228,7 @@ def[T] UdpServer[T] {
 		if !(*rt).running.CompareExchange(true, false) {
 			return
 		}
-		_ = (*rt).sweepStop.TrySend(true)
+		_ = (*rt).sweepStop.TrySend(.())
 		var rs = (*rt).recvSock
 		rs.Close()
 		var wi: I64 = 0

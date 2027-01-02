@@ -108,6 +108,10 @@ jobs:
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
+      - name: Run UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
+
       - name: Linux --no-libc static ELF smoke check (writev/sendfile/splice)
         if: runner.os == 'Linux'
         shell: bash

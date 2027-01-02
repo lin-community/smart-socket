@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -108,9 +108,9 @@ Reusable bounded `ReadBuffer` with SIMD byte scanning and zero-copy length-field
 - `pub fun Plugin.Noop() -> Plugin[T]` — Returns a no-op plugin that accepts all connections and messages.
 - `pub struct MonitorSnapshot { pub activeSessions: I64 pub totalAccepted: I64 pub totalRejected: I64 pub messagesIn: I64 pub messagesOut: I64 pub bytesIn: I64 pub bytesOut: I64 pub droppedWrites: I64 pub decodeErrors: I64 pub totalErrors: I64 }` — Zero-allocation snapshot of atomic `MonitorPlugin` counters.
 - `pub fun MonitorSnapshot.Eq(self, other: MonitorSnapshot) -> Bool` — Returns `true` if all counters match exactly.
-- `pub struct MonitorCounters { pub activeSessions: atomic.I64 pub totalAccepted: atomic.I64 pub totalRejected: atomic.I64 pub messagesIn: atomic.I64 pub messagesOut: atomic.I64 pub bytesIn: atomic.I64 pub bytesOut: atomic.I64 pub droppedWrites: atomic.I64 pub decodeErrors: atomic.I64 pub totalErrors: atomic.I64 }` — Lock-free atomic counter block backing `MonitorPlugin`.
-- `pub fun MonitorCounters.New() -> ^MonitorCounters` — Allocates a zero-initialized boxed counter block.
-- `pub fun MonitorCounters.Snapshot(self) -> MonitorSnapshot` — Reads all counters atomically with zero heap allocation (`0 B/op`, `0 allocs/op`).
+- `pub struct MonitorCounters { pub activeSessions: atomic.I64 pub totalAccepted: atomic.I64 pub totalRejected: atomic.I64 pub messagesIn: atomic.I64 pub messagesOut: atomic.I64 pub bytesIn: atomic.I64 pub bytesOut: atomic.I64 pub droppedWrites: atomic.I64 pub decodeErrors: atomic.I64 pub totalErrors: atomic.I64 /* private fields */ }` — Lock-free atomic counter block backing `MonitorPlugin` with 64 cache-line-padded shards
+- `pub fun MonitorCounters.New() -> ^MonitorCounters` — Allocates a zero-initialized boxed counter block with 64 cache-line-padded hot shards.
+- `pub fun MonitorCounters.Snapshot(self) -> MonitorSnapshot` — Reads all counters atomically (summing across all active shards) with zero heap allocation (`0 B/op`, `0 allocs/op`).
 - `pub struct MonitorPlugin[T] { pub counters: ^MonitorCounters }` — Lock-free observability plugin powered by `core.atomic.I64`.
 - `pub fun MonitorPlugin.New() -> MonitorPlugin[T]` — Creates a new `MonitorPlugin` with zeroed atomic counters.
 - `pub fun MonitorPlugin.FromCounters(counters: ^MonitorCounters) -> MonitorPlugin[T]` — Wraps an existing shared counter block.
@@ -184,27 +184,6 @@ Reusable bounded `ReadBuffer` with SIMD byte scanning and zero-copy length-field
 - `pub fun MessageProcessor.FromHandler(handler: Func(Session,T)->Unit) -> MessageProcessor[T]` — Creates a `MessageProcessor` with a no-op state event callback.
 - `pub fun NowMs() -> I64` — Monotonic clock helper returning milliseconds.
 - `pub struct Session { /* private fields */ }` — Coroutine-safe handle to an active TCP, TLS, or custom-transport session.
-- `pub fun Session.New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: Option[net.TcpStream], counters: Option[^MonitorCounters]) -> Session` — Creates a new boxed session state handle (attachments map is allocated lazily).
-- `pub fun Session.Id(self) -> I64` — Returns the unique numeric identifier of this session.
-- `pub fun Session.RemoteAddr(self) -> String` — Returns the remote peer address string (e.g. `"127.0.0.1:54321"`).
-- `pub fun Session.IsTls(self) -> Bool` — Returns `true` if this session runs over TLS 1.3 or a custom encrypted transport.
-- `pub fun Session.IsClosed(self) -> Bool` — Returns `true` once the session has closed or begun closing.
-- `pub fun Session.IsHijacked(self) -> Bool` — Returns `true` once ownership of this session's underlying connection has been hijacked.
-- `pub fun Session.Hijack(var self) -> Result[HijackedConn,SocketError]` — Transfers ownership of the underlying transport and any buffered unread bytes to the caller.
-- `pub fun Session.LastReadMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last inbound read.
-- `pub fun Session.LastWriteMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last outbound write.
-- `pub fun Session.IsReadPaused(self) -> Bool` — Returns `true` if inbound reading is currently paused.
-- `pub fun Session.Write(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Copies and enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
-- `pub fun Session.WriteFlush(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Copies and enqueues raw frame bytes and marks the batch for immediate flushing.
-- `pub fun Session.WriteOwned(self, var buf: List[U8]) -> Result[Unit,SocketError]` — Takes ownership of `buf` and enqueues it with zero payload copying.
-- `pub fun Session.WriteShared(self, shared: SharedBytes) -> Result[Unit,SocketError]` — Enqueues an immutable `SharedBytes` payload with zero copying and zero payload allocation.
-- `pub fun Session.WriteVectored(self, bufs: Slice[Slice[U8]]) -> Result[I64,SocketError]` — Enqueues multiple byte slices as a single atomic vectored write and returns total bytes enqueued.
-- `pub fun Session.WriteAllVectored(self, bufs: Slice[Slice[U8]]) -> Result[Unit,SocketError]` — Enqueues all slices in `bufs` as an atomic vectored write guaranteed to transmit every byte.
-- `pub fun Session.WriteVectoredSegments(self, var segments: List[WriteSegment]) -> Result[Unit,SocketError]` — Takes ownership of `segments` and enqueues a zero-copy vectored write (zero payload copies).
-- `pub fun Session.WriteVectoredPair(self, var head: List[U8], var body: List[U8]) -> Result[Unit,SocketError]` — Takes ownership of `head` and `body` and writes them via zero-copy vectored I/O (`writev` on TCP)
-- `pub fun Session.WriteVectoredHeadShared(self, var head: List[U8], body: SharedBytes) -> Result[Unit,SocketError]` — Pairs an owned `head` buffer with an immutable `SharedBytes` `body` for zero-copy vectored I/O.
-- `pub fun Session.SendFile(self, path: String, offset: I64, count: I64) -> Result[Unit,SocketError]` — Enqueues a kernel zero-copy `sendfile` (`TcpStream.SendFile` on plain TCP, chunked `std.fs.File`
-- `pub fun Session.Flush(self, timeoutMs: I64) -> Result[Unit,SocketError]` — Waits (zero polling) until all currently queued outbound writes have been flushed
 - `pub fun Session.IsDirectWrite(self) -> Bool` — Returns `true` if this session is running in fiber-local direct-write mode (`ServerOptions.directWrite`).
 - `pub fun Session.OutBufLen(self) -> I64` — Returns the number of bytes currently coalesced inside the fiber-local direct-write buffer (`0` in async mode).
 - `pub fun Session.OutBufCap(self) -> I64` — Returns the current backing capacity of the fiber-local direct-write buffer (`0` in async mode).
@@ -228,9 +207,30 @@ Reusable bounded `ReadBuffer` with SIMD byte scanning and zero-copy length-field
 - `pub fun Session.WriteSyscalls(self) -> I64` — Returns total underlying socket `Write` calls made by this session.
 - `pub fun Session.BytesOut(self) -> I64` — Returns total bytes flushed to the transport by this session.
 - `pub fun Session.QueueLen(self) -> I64` — Returns the current number of pending items in the write queue.
-- `pub fun Session.MarkRead(self, nBytes: I64)` — Records inbound activity timestamp and optional byte counter.
+- `pub fun Session.MarkRead(self, nBytes: I64)` — Records inbound activity timestamp (when idle tracking is enabled) and sharded byte counter.
 - `pub fun Session.CheckIdle(self, nowMs: I64, readIdleMs: I64, writeIdleMs: I64) -> AnonPos(Bool,Bool)` — Checks idle thresholds once and returns `(fireReadIdle, fireWriteIdle)` (edge-triggered per idle period).
 - `pub fun DispatchStateEvent[T](session: Session, ev: StateEvent, plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Dispatches `ev` to all plugins followed by `processor.onStateEvent` (never holding locks).
+- `pub fun Session.New(id: I64, remoteAddr: String, isTls: Bool, opts: ServerOptions, tcp: Option[net.TcpStream], counters: Option[^MonitorCounters]) -> Session` — Creates a new boxed session state handle (attachments map is allocated lazily).
+- `pub fun Session.Id(self) -> I64` — Returns the unique numeric identifier of this session.
+- `pub fun Session.RemoteAddr(self) -> String` — Returns the remote peer address string (e.g. `"127.0.0.1:54321"`).
+- `pub fun Session.IsTls(self) -> Bool` — Returns `true` if this session runs over TLS 1.3 or a custom encrypted transport.
+- `pub fun Session.IsClosed(self) -> Bool` — Returns `true` once the session has closed or begun closing.
+- `pub fun Session.IsHijacked(self) -> Bool` — Returns `true` once ownership of this session's underlying connection has been hijacked.
+- `pub fun Session.Hijack(var self) -> Result[HijackedConn,SocketError]` — Transfers ownership of the underlying transport and any buffered unread bytes to the caller.
+- `pub fun Session.LastReadMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last inbound read.
+- `pub fun Session.LastWriteMs(self) -> I64` — Returns the monotonic millisecond timestamp of the last outbound write.
+- `pub fun Session.IsReadPaused(self) -> Bool` — Returns `true` if inbound reading is currently paused.
+- `pub fun Session.Write(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Copies and enqueues raw frame bytes into the auto-coalescing `WriteBuffer`.
+- `pub fun Session.WriteFlush(self, data: Slice[U8]) -> Result[Unit,SocketError]` — Copies and enqueues raw frame bytes and marks the batch for immediate flushing.
+- `pub fun Session.WriteOwned(self, var buf: List[U8]) -> Result[Unit,SocketError]` — Takes ownership of `buf` and enqueues it with zero payload copying.
+- `pub fun Session.WriteShared(self, shared: SharedBytes) -> Result[Unit,SocketError]` — Enqueues an immutable `SharedBytes` payload with zero copying and zero payload allocation.
+- `pub fun Session.WriteVectored(self, bufs: Slice[Slice[U8]]) -> Result[I64,SocketError]` — Enqueues multiple byte slices as a single atomic vectored write and returns total bytes enqueued.
+- `pub fun Session.WriteAllVectored(self, bufs: Slice[Slice[U8]]) -> Result[Unit,SocketError]` — Enqueues all slices in `bufs` as an atomic vectored write guaranteed to transmit every byte.
+- `pub fun Session.WriteVectoredSegments(self, var segments: List[WriteSegment]) -> Result[Unit,SocketError]` — Takes ownership of `segments` and enqueues a zero-copy vectored write (zero payload copies).
+- `pub fun Session.WriteVectoredPair(self, var head: List[U8], var body: List[U8]) -> Result[Unit,SocketError]` — Takes ownership of `head` and `body` and writes them via zero-copy vectored I/O (`writev` on TCP)
+- `pub fun Session.WriteVectoredHeadShared(self, var head: List[U8], body: SharedBytes) -> Result[Unit,SocketError]` — Pairs an owned `head` buffer with an immutable `SharedBytes` `body` for zero-copy vectored I/O.
+- `pub fun Session.SendFile(self, path: String, offset: I64, count: I64) -> Result[Unit,SocketError]` — Enqueues a kernel zero-copy `sendfile` (`TcpStream.SendFile` on plain TCP, chunked `std.fs.File`
+- `pub fun Session.Flush(self, timeoutMs: I64) -> Result[Unit,SocketError]` — Waits (zero polling) until all currently queued outbound writes have been flushed
 - `pub const VERSION: String` — Package version matching `lin.toml`.
 - `pub struct CustomTransport { pub readInto: Func(List[U8],I64)->Result[I64,SocketError] pub writeAll: Func(Slice[U8])->Result[Unit,SocketError] pub setReadTimeoutMs: Func(I64)->Unit pub close: Func()->Unit pub writeVectored: Option[Func(Slice[Slice[U8]])->Result[Unit,SocketError]] }` — Pluggable encrypted/wrapped stream adapter (e.g. TLCP, mTLS, or custom framing).
 - `pub fun WriteVectoredTcp(var tcp: net.TcpStream, bufs: Slice[Slice[U8]]) -> Result[I64,SocketError]` — Performs a single zero-copy vectored write directly to a TCP stream (`std.net.TcpStream.WriteVectored`).
@@ -240,9 +240,9 @@ Reusable bounded `ReadBuffer` with SIMD byte scanning and zero-copy length-field
 - `pub fun SendFileTcp(var tcp: net.TcpStream, path: String, offset: I64, count: I64) -> Result[I64,SocketError]` — Transfers up to `count` bytes (`count < 0` = until EOF) from `path` starting at `offset` directly
 - `pub fun SpliceTcp(var src: net.TcpStream, var dst: net.TcpStream, maxBytes: I64) -> Result[I64,SocketError]` — Transfers up to `maxBytes` (`< 0` = until EOF) directly from `src` to `dst` using kernel
 - `pub fun SendFileFallback(path: String, offset: I64, count: I64, writeChunk: Func(Slice[U8])->Result[Unit,SocketError]) -> Result[I64,SocketError]` — Pure-Lin bounded chunked file streaming fallback (used by TLS and `CustomTransport` sessions).
+- `pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a pluggable `CustomTransport` session in a single-owner protected I/O loop (`--race` clean),
 - `pub fun RunPlainSession[T](session: Session, tcp: net.TcpStream, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a full-duplex plain TCP session with dedicated reader and writer coroutines
 - `pub fun RunTlsSession[T](session: Session, stream: tls.Stream[net.TcpStream], opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a TLS 1.3 session in a single-owner protected I/O loop (100% `--race` clean),
-- `pub fun RunCustomSession[T](session: Session, transport: CustomTransport, opts: ServerOptions, protocol: Protocol[T], plugins: List[Plugin[T]], processor: MessageProcessor[T])` — Runs a pluggable `CustomTransport` session in a single-owner protected I/O loop (`--race` clean),
 - `pub struct UdpClient[T] { /* private fields */ }` — High-level connected UDP client backed by Lin's async Netpoller.
 - `pub fun UdpClient.Dial(remoteAddr: String, proto: Protocol[T], readTimeoutMs: I64) -> Result[UdpClient[T],SocketError]` — Binds an ephemeral local socket, connects to `remoteAddr`, and configures `readTimeoutMs`.
 - `pub fun UdpClient.Send(var self, payload: Slice[U8]) -> Result[I64,SocketError]` — Sends a pre-encoded datagram payload to the connected peer.
