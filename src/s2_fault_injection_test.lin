@@ -1,0 +1,345 @@
+//! Phase III S-grade fault-injection & negative regression tests for `smart-socket`:
+//! - Half-close mid-header / mid-payload isolation on standard & directWrite servers
+//! - Oversized length-field DoS & underflow header rejection with monitor error tracking
+//! - Corrupt/oversized delimiter and invalid UTF-8 line rejection over loopback TCP
+//! - Concurrent mixed healthy + adversarial clients under `--race` and `--ubsan`
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fun RunHalfCloseScenario(t: ^testing.Test, directWrite: Bool) {
+	let proto = LengthFieldProtocol(4, false, 4096)
+	let enc = proto.encode
+	let closedCount = box atomic.I64.New(0)
+	let proc = MessageProcessor[List[U8]]{
+		process: (s, msg) => {
+			var wire = List[U8].WithCapacity(msg.Len() + 4)
+			match enc(msg, var wire) {
+				.Ok(_) => {
+					if directWrite {
+						_ = s.AppendOut(wire.AsSlice())
+						_ = s.FlushOut()
+					} else {
+						_ = s.WriteOwned(var wire)
+					}
+				}
+				.Err(_) => s.Close(true)
+			}
+		}
+		onStateEvent: (_s, ev) => match ev {
+			.SessionClosed => {
+				_ = (*closedCount).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}
+	var server = QuickServer[List[U8]].New(proto, proc).WithDirectWrite(directWrite)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))
+
+	// Healthy client stays open across all adversarial half-closes.
+	var healthy = t.AssertOk(net.TcpStream.Connect(addr))
+	let ping1 = EncodeFrame(proto, b"healthy-before-fault")
+	_ = t.AssertOk(WriteAllRawTcp(var healthy, ping1.AsSlice()))
+	let pong1 = t.AssertOk(ReadExactTcp(var healthy, ping1.Len()))
+	AssertBytesEqual(t, pong1.AsSlice(), ping1.AsSlice())
+
+	// Fault 1: half-close after only 2 header bytes.
+	var halfHdr = t.AssertOk(net.TcpStream.Connect(addr))
+	let twoBytes: Array[U8, 2] = [0x00u8, 0x00u8]
+	_ = t.AssertOk(WriteAllRawTcp(var halfHdr, twoBytes.AsSlice()))
+	halfHdr.Close()
+
+	// Fault 2: header claims 1024 bytes, only 16 bytes written before FIN.
+	var halfBody = t.AssertOk(net.TcpStream.Connect(addr))
+	let truncFrame = List[U8].WithCapacity(20)
+	truncFrame.Push(0x00u8)
+	truncFrame.Push(0x00u8)
+	truncFrame.Push(0x04u8)
+	truncFrame.Push(0x00u8)
+	var k: I64 = 0
+	for k < 16 {
+		truncFrame.Push((0x41 + k) as U8)
+		k += 1
+	}
+	_ = t.AssertOk(WriteAllRawTcp(var halfBody, truncFrame.AsSlice()))
+	halfBody.Close()
+
+	// Wait for both half-closed sessions to be accepted, process truncated bytes, and close cleanly.
+	var waitMs: I64 = 0
+	for (*closedCount).Load() < 2 && waitMs < 2_000 {
+		time.SleepMillis(5)
+		waitMs += 5
+	}
+	t.Assert((*closedCount).Load() >= 2, "expected both half-closed sessions to close cleanly")
+
+	// Healthy client must remain completely unaffected.
+	let ping2 = EncodeFrame(proto, b"healthy-after-half-close")
+	_ = t.AssertOk(WriteAllRawTcp(var healthy, ping2.AsSlice()))
+	let pong2 = t.AssertOk(ReadExactTcp(var healthy, ping2.Len()))
+	AssertBytesEqual(t, pong2.AsSlice(), ping2.AsSlice())
+
+	healthy.Close()
+	server.Shutdown()
+	t.Assert((*closedCount).Load() >= 3, "expected >= 3 closed sessions")
+}
+
+@Test
+fun TestFaultHalfCloseTruncatedFrameIsolation(t: ^testing.Test) {
+	RunHalfCloseScenario(t, false)
+	RunHalfCloseScenario(t, true)
+}
+
+@Test
+fun TestFaultOversizedLengthAndHeaderUnderflowRejection(t: ^testing.Test) {
+	// includeHeaderLen=true rejects rawLen < 4 as well as oversized frames > maxFrameBytes.
+	let proto = LengthFieldProtocol(4, true, 1024)
+	let enc = proto.encode
+	let monitor = MonitorPlugin[List[U8]].New()
+	let decodeErrs = box atomic.I64.New(0)
+	let proc = MessageProcessor[List[U8]]{
+		process: (s, msg) => {
+			var wire = List[U8].WithCapacity(msg.Len() + 4)
+			match enc(msg, var wire) {
+				.Ok(_) => {
+					_ = s.WriteOwned(var wire)
+				}
+				.Err(_) => s.Close(true)
+			}
+		}
+		onStateEvent: (_s, ev) => match ev {
+			.DecodeError(_) => {
+				_ = (*decodeErrs).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}
+	var server = QuickServer[List[U8]].New(proto, proc).WithMonitor(monitor)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))
+
+	// Fault A: oversized 4-byte length (0x0010_0000 > 1024).
+	var c1 = t.AssertOk(net.TcpStream.Connect(addr))
+	c1.SetReadTimeout(time.Duration.FromMillis(1_500))
+	let bomb: Array[U8, 4] = [0x00u8, 0x10u8, 0x00u8, 0x00u8]
+	_ = t.AssertOk(WriteAllRawTcp(var c1, bomb.AsSlice()))
+	let sink1 = List[U8].WithCapacity(16)
+	match c1.Read(sink1, 16) {
+		.Ok(n) => t.Equal(n, 0, "server must close oversized-frame peer")
+		.Err(_) => {}
+	}
+	c1.Close()
+
+	// Fault B: underflow length (rawLen = 2 < headerBytes 4 when includeHeaderLen=true).
+	var c2 = t.AssertOk(net.TcpStream.Connect(addr))
+	c2.SetReadTimeout(time.Duration.FromMillis(1_500))
+	let underflow: Array[U8, 4] = [0x00u8, 0x00u8, 0x00u8, 0x02u8]
+	_ = t.AssertOk(WriteAllRawTcp(var c2, underflow.AsSlice()))
+	let sink2 = List[U8].WithCapacity(16)
+	match c2.Read(sink2, 16) {
+		.Ok(n) => t.Equal(n, 0, "server must close underflow-header peer")
+		.Err(_) => {}
+	}
+	c2.Close()
+
+	// Healthy follow-up must succeed immediately.
+	var okCli = t.AssertOk(net.TcpStream.Connect(addr))
+	let okWire = EncodeFrame(proto, b"ok-after-dos")
+	_ = t.AssertOk(WriteAllRawTcp(var okCli, okWire.AsSlice()))
+	let okEcho = t.AssertOk(ReadExactTcp(var okCli, okWire.Len()))
+	AssertBytesEqual(t, okEcho.AsSlice(), okWire.AsSlice())
+	okCli.Close()
+
+	server.Shutdown()
+	t.Assert((*decodeErrs).Load() >= 2, "expected >= 2 decode errors")
+	t.Assert(monitor.Snapshot().totalErrors >= 2, "monitor must record decode errors")
+}
+
+@Test
+fun TestFaultCorruptDelimiterAndInvalidUtf8LineRejection(t: ^testing.Test) {
+	// 1. LineProtocol over live TCP rejects invalid UTF-8 and oversized lines.
+	let lineProto = LineProtocol(64)
+	let lineErrs = box atomic.I64.New(0)
+	let lineOk = Channel[String].New(4)
+	let proc = MessageProcessor[String]{
+		process: (s, line) => {
+			_ = lineOk.TrySend(line)
+			_ = s.Write((line + "\n").Bytes())
+		}
+		onStateEvent: (_s, ev) => match ev {
+			.DecodeError(_) => {
+				_ = (*lineErrs).FetchAdd(1)
+			}
+			_ => {}
+		}
+	}
+	var srv = QuickServer[String].New(lineProto, proc)
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + srv.Port().ToString()))
+
+	// Fault A: invalid UTF-8 overlong sequence (0xC0 0xAF) terminated by '\n'.
+	var badUtf8 = t.AssertOk(net.TcpStream.Connect(addr))
+	badUtf8.SetReadTimeout(time.Duration.FromMillis(1_500))
+	let badBytes: Array[U8, 4] = [0xC0u8, 0xAFu8, b'x', b'\n']
+	_ = t.AssertOk(WriteAllRawTcp(var badUtf8, badBytes.AsSlice()))
+	let sinkA = List[U8].WithCapacity(16)
+	match badUtf8.Read(sinkA, 16) {
+		.Ok(n) => t.Equal(n, 0, "invalid UTF-8 line must close peer")
+		.Err(_) => {}
+	}
+	badUtf8.Close()
+
+	// Fault B: oversized line (> 64 bytes without '\n').
+	var longCli = t.AssertOk(net.TcpStream.Connect(addr))
+	longCli.SetReadTimeout(time.Duration.FromMillis(1_500))
+	let longBuf = List[U8].WithCapacity(96)
+	var i: I64 = 0
+	for i < 96 {
+		longBuf.Push(b'A')
+		i += 1
+	}
+	_ = t.AssertOk(WriteAllRawTcp(var longCli, longBuf.AsSlice()))
+	let sinkB = List[U8].WithCapacity(16)
+	match longCli.Read(sinkB, 16) {
+		.Ok(n) => t.Equal(n, 0, "oversized line must close peer")
+		.Err(_) => {}
+	}
+	longCli.Close()
+
+	// Valid UTF-8 line still works cleanly.
+	var goodCli = t.AssertOk(net.TcpStream.Connect(addr))
+	_ = t.AssertOk(WriteAllRawTcp(var goodCli, b"hello-line\n"))
+	match lineOk.RecvTimeoutMs(2_000) {
+		.Ok(got) => t.Equal(got, "hello-line")
+		_ => t.Fail("expected valid line after faults")
+	}
+	goodCli.Close()
+	srv.Shutdown()
+	t.Assert((*lineErrs).Load() >= 2, "expected >= 2 line decode errors")
+
+	// 2. Direct UTF-8 surrogate / truncated multi-byte boundary assertions.
+	let surrogate: Array[U8, 3] = [0xEDu8, 0xA0u8, 0x80u8]
+	t.Equal(IsValidUtf8Bytes(surrogate.AsSlice()), false)
+	let trunc3: Array[U8, 2] = [0xE2u8, 0x82u8]
+	t.Equal(IsValidUtf8Bytes(trunc3.AsSlice()), false)
+	let bad4: Array[U8, 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8]
+	t.Equal(IsValidUtf8Bytes(bad4.AsSlice()), false)
+}
+
+@Test
+fun TestFaultConcurrentHealthyAndAdversarialMix(t: ^testing.Test) {
+	let proto = LengthFieldProtocol(4, false, 8192)
+	let enc = proto.encode
+	let monitor = MonitorPlugin[List[U8]].New()
+	let proc = MessageProcessor[List[U8]]{
+		process: (s, msg) => {
+			var wire = List[U8].WithCapacity(msg.Len() + 4)
+			match enc(msg, var wire) {
+				.Ok(_) => {
+					_ = s.WriteOwned(var wire)
+				}
+				.Err(_) => s.Close(true)
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+	var server = QuickServer[List[U8]].New(proto, proc).WithMonitor(monitor)
+	_ = t.AssertOk(server.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(server.Start())
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + server.Port().ToString()))
+
+	let healthyErrors = box atomic.I64.New(0)
+	let healthyFrames = box atomic.I64.New(0)
+	let faultsDone = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+
+	// 6 concurrent healthy clients x 25 echoed frames each.
+	var h: I64 = 0
+	for h < 6 {
+		let wid = h
+		wg.Add(1)
+		_ = spawn {
+			defer wg.Done()
+			match net.TcpStream.Connect(addr) {
+				.Ok(stream) => {
+					var cli = stream
+					defer cli.Close()
+					_ = cli.SetNoDelay(true)
+					var r: I64 = 0
+					for r < 25 {
+						let msg = "w" + wid.ToString() + "-seq-" + r.ToString()
+						let wire = EncodeFrame(proto, msg.Bytes())
+						match WriteAllRawTcp(var cli, wire.AsSlice()) {
+							.Ok(_) => match ReadExactTcp(var cli, wire.Len()) {
+								.Ok(got) => {
+									if got.Len() == wire.Len() {
+										_ = (*healthyFrames).FetchAdd(1)
+									} else {
+										_ = (*healthyErrors).FetchAdd(1)
+									}
+								}
+								.Err(_) => {
+									_ = (*healthyErrors).FetchAdd(1)
+								}
+							}
+							.Err(_) => {
+								_ = (*healthyErrors).FetchAdd(1)
+							}
+						}
+						r += 1
+					}
+				}
+				.Err(_) => {
+					_ = (*healthyErrors).FetchAdd(1)
+				}
+			}
+		}
+		h += 1
+	}
+
+	// 3 concurrent fault injectors sending oversize bombs & mid-frame half-closes.
+	var f: I64 = 0
+	for f < 3 {
+		let fid = f
+		wg.Add(1)
+		_ = spawn {
+			defer wg.Done()
+			var r: I64 = 0
+			for r < 8 {
+				match net.TcpStream.Connect(addr) {
+					.Ok(stream) => {
+						var cli = stream
+						if (fid + r) % 2 == 0 {
+							let bomb: Array[U8, 4] = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+							_ = WriteAllRawTcp(var cli, bomb.AsSlice())
+						} else {
+							let half: Array[U8, 6] = [0x00u8, 0x00u8, 0x01u8, 0x00u8, b'X', b'Y']
+							_ = WriteAllRawTcp(var cli, half.AsSlice())
+						}
+						cli.Close()
+						_ = (*faultsDone).FetchAdd(1)
+					}
+					.Err(_) => {}
+				}
+				time.SleepMillis(2)
+				r += 1
+			}
+		}
+		f += 1
+	}
+
+	wg.Wait()
+	server.Shutdown()
+	t.Equal((*healthyErrors).Load(), 0, "healthy clients must see zero errors during faults")
+	t.Equal((*healthyFrames).Load(), 150, "all 6x25 healthy frames must round-trip")
+	t.Equal((*faultsDone).Load(), 24, "all 3x8 fault injections must complete")
+	t.Equal(monitor.Snapshot().activeSessions, 0, "zero leaked sessions after shutdown")
+}

@@ -19,10 +19,10 @@ Requires Lin `>=0.22.0`. Add `smart-socket` to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.10" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.11" }
 ```
 
-Recent `0.2.9–0.2.10` releases on Lin `0.22.0` add `@Align(64)` + `activeShardMask` sharded `MonitorCounters`, 64B Min-SIMD `ReadBuffer.FindByte`, zero-alloc `WriteBatch` coalescing, `@Cold` error paths, typed `Channel[Unit]` / `WriterOutcome` lifecycle signaling (eliminating `Channel[Bool](1)` pseudo-locks), and `--opt speed` / `--race` / `--ubsan` CI verification — all 100% SemVer backward-compatible (`0 breaking`). Earlier `0.2.5+` upgrades introduced the flat zero-alloc `@NoGC` `ByteTree[V]` radix trie, `@NoGC` `FixedByteBuf` wire framing buffer, opt-in fiber-local `directWrite` mode (`Session.AppendOut` / `WriteOutWith` / `FlushOut*` / `SendFileOut` / `BufferedReadLen` with high-water `outBufMaxRetain` shrink), `QuickServer.WithSessionFactory` / `WithProcessorFactory`, lock-free `Session.SetUserData` / `SetRawAttachment`, and `ReadBuffer.FindByteFrom` / `FindBytesFrom` / `ShrinkIfOversized`.
+Recent `0.2.9–0.2.11` releases on Lin `0.22.0` add `@Align(64)` + `activeShardMask` sharded `MonitorCounters`, 64B Min-SIMD `ReadBuffer.FindByte`, zero-alloc `WriteBatch` coalescing, `@Cold` error paths, typed `Channel[Unit]` / `WriterOutcome` lifecycle signaling (eliminating `Channel[Bool](1)` pseudo-locks), permanent half-close/oversize/corrupt-frame fault-injection regression tests (`src/s2_fault_injection_test.lin`), and `--opt speed` / `--race` / `--ubsan` CI verification — all 100% SemVer backward-compatible (`0 breaking`). Earlier `0.2.5+` upgrades introduced the flat zero-alloc `@NoGC` `ByteTree[V]` radix trie, `@NoGC` `FixedByteBuf` wire framing buffer, opt-in fiber-local `directWrite` mode (`Session.AppendOut` / `WriteOutWith` / `FlushOut*` / `SendFileOut` / `BufferedReadLen` with high-water `outBufMaxRetain` shrink), `QuickServer.WithSessionFactory` / `WithProcessorFactory`, lock-free `Session.SetUserData` / `SetRawAttachment`, and `ReadBuffer.FindByteFrom` / `FindBytesFrom` / `ShrinkIfOversized`.
 
 ## Quick Start
 
@@ -65,7 +65,7 @@ See [`examples/echo_server.lin`](examples/echo_server.lin) and [`examples/length
 
 ## Performance Baselines (Lin 0.22.0, `--opt speed`)
 
-Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` (`smart-socket@0.2.10`, Lin `0.22.0`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` (`smart-socket@0.2.11`, Lin `0.22.0`, zero non-test runtime changes from `0.2.10`):
 
 | Benchmark | Median | +/- | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: |

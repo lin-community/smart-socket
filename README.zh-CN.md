@@ -19,10 +19,10 @@
 
 ```toml
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.10" }
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.11" }
 ```
 
-`0.2.9–0.2.10`（Lin `0.22.0`）新增 `@Align(64)` + `activeShardMask` 分片 `MonitorCounters`、64B Min-SIMD `ReadBuffer.FindByte`、零分配 `WriteBatch` 合并、`@Cold` 错误路径、类型化 `Channel[Unit]` / `WriterOutcome` 生命周期信号（全面移除 `Channel[Bool](1)` 伪锁）以及 `--opt speed` / `--race` / `--ubsan` CI 门禁，100% 保持 SemVer 向后兼容（`0 breaking`）。此前 `0.2.5+` 引入扁平零分配 `@NoGC` `ByteTree[V]` 基数树、`@NoGC` `FixedByteBuf` 帧头缓冲、可选协程本地 `directWrite` 直写模式、`QuickServer.WithSessionFactory` / `WithProcessorFactory`、无锁 `Session.SetUserData` / `SetRawAttachment` 及 `ReadBuffer.FindByteFrom` / `FindBytesFrom` / `ShrinkIfOversized`。
+`0.2.9–0.2.11`（Lin `0.22.0`）新增 `@Align(64)` + `activeShardMask` 分片 `MonitorCounters`、64B Min-SIMD `ReadBuffer.FindByte`、零分配 `WriteBatch` 合并、`@Cold` 错误路径、类型化 `Channel[Unit]` / `WriterOutcome` 生命周期信号（全面移除 `Channel[Bool](1)` 伪锁）、半关闭/超长帧/畸形帧故障注入回归测试（`src/s2_fault_injection_test.lin`）以及 `--opt speed` / `--race` / `--ubsan` CI 门禁，100% 保持 SemVer 向后兼容（`0 breaking`）。此前 `0.2.5+` 引入扁平零分配 `@NoGC` `ByteTree[V]` 基数树、`@NoGC` `FixedByteBuf` 帧头缓冲、可选协程本地 `directWrite` 直写模式、`QuickServer.WithSessionFactory` / `WithProcessorFactory`、无锁 `Session.SetUserData` / `SetRawAttachment` 及 `ReadBuffer.FindByteFrom` / `FindBytesFrom` / `ShrinkIfOversized`。
 
 ## 快速开始
 
@@ -65,7 +65,7 @@ pub fun Main() {
 
 ## 性能基线（Lin 0.22.0，`--opt speed`）
 
-在 `aarch64-macos` 下执行 `lin bench --opt speed --time 100ms --samples 3 .` 实测（`smart-socket@0.2.10`，Lin `0.22.0`）：
+在 `aarch64-macos` 下执行 `lin bench --opt speed --time 100ms --samples 3 .` 实测（`smart-socket@0.2.11`，Lin `0.22.0`，相对 `0.2.10` 非测试运行时零改动）：
 
 | Benchmark | 中位数 | 波动 (+/-) | 吞吐 | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: |
